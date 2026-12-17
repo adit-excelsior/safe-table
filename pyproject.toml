@@ -1,0 +1,44 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "safe-table"
+version = "0.1.0"
+description = "Zero-dependency, join-preserving dataset anonymizer for data analysts and LLM workflows"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.9"
+authors = [
+    { name = "Aditya Sornapudi" }
+]
+keywords = [
+    "data-analysis",
+    "anonymization",
+    "pii",
+    "pseudonymization",
+    "privacy",
+    "llm",
+    "csv",
+    "data-engineering",
+    "cli",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Topic :: Security",
+    "Topic :: Utilities",
+]
+
+[project.urls]
+Homepage = "https://github.com/adit-excelsior/safe-table"
+Issues = "https://github.com/adit-excelsior/safe-table/issues"
+
+[project.scripts]
+safe-table = "safe_table.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["safe_table*"]

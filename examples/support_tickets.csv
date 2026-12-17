@@ -1,0 +1,5 @@
+ticket_id,customer_id,created_at,priority,agent_notes
+TKT-901,CUST-1001,2025-02-01,high,Spoke with Ananya Sharma at ananya.sharma@northwind-demo.example (+1-555-010-2001) regarding CUST-1001 SSO login from 203.0.113.10.
+TKT-902,CUST-1002,2025-02-18,medium,Marcus Reed requested invoice copy sent to m.reed@contoso-demo.example for order ORD-5003.
+TKT-903,CUST-1003,2025-04-03,high,Escalated refund for Sofia Alvarez (CUST-1003); callback left on +1-555-010-2003.
+TKT-904,CUST-1005,2025-04-05,low,Onboarding walkthrough completed with Elena Novak at Woodgrove Health.

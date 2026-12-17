@@ -1,0 +1,639 @@
+"""
+Join-preserving, deterministic pseudonymization, numeric jitter, date shifting,
+free-text scrubbing, leak verification, and reversible vault engine.
+"""
+
+import hashlib
+import hmac
+import json
+import re
+import secrets
+from dataclasses import asdict, dataclass, field
+from datetime import datetime, timedelta
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Set, Tuple
+
+from .detector import (
+    CARD_RE,
+    DATE_ISO_RE,
+    EMAIL_RE,
+    IBAN_RE,
+    IPV4_RE,
+    PHONE_RE,
+    SSN_RE,
+    ColumnFinding,
+    TableScan,
+    luhn_valid,
+    scan_table,
+)
+from .io_utils import TableData
+
+FIRST_NAMES = [
+    "Aarav", "Maya", "Liam", "Nora", "Zain", "Elena", "Rohan", "Clara",
+    "Mateo", "Priya", "Owen", "Hana", "Soren", "Ananya", "Lucas", "Yara",
+    "Devon", "Tessa", "Kiran", "Freya", "Julian", "Mina", "Caleb", "Sana",
+    "Theo", "Linnea", "Arjun", "Naomi", "Felix", "Ines", "Miles", "Aisha",
+]
+
+LAST_NAMES = [
+    "Mehta", "Jensen", "Patel", "Lindqvist", "Alvarez", "Novak", "Sato", "Brooks",
+    "Kowalski", "Nair", "Mercer", "Okafor", "Verma", "Haddad", "Keller", "Silva",
+    "Thornton", "Bhatia", "Moreau", "Kim", "Richter", "Desai", "Sinclair", "Vargas",
+    "Cho", "Diaz", "Bauer", "Menon", "Ferreira", "Walsh", "Nolan", "Takahashi",
+]
+
+COMPANY_PREFIX = [
+    "Northstar", "Crestline", "Vanguard", "Silverpine", "BluePeak", "Ironwood",
+    "Clearwater", "Harborline", "Redwood", "Summit", "Evergreen", "Beacon",
+    "Meridian", "Cobalt", "Keystone", "Alder",
+]
+
+COMPANY_SUFFIX = ["Analytics", "Logistics", "Systems", "Holdings", "Labs", "Group", "Industries", "Tech"]
+
+STREET_NAMES = [
+    "Oak", "Maple", "Cedar", "Pine", "Elm", "Birch", "Willow", "Spruce",
+    "Harbor", "Summit", "Meadow", "River", "Lakeview", "Highland", "Park", "Sunset",
+]
+
+STREET_TYPES = ["St", "Ave", "Blvd", "Rd", "Ln", "Dr", "Way", "Ct"]
+
+PREFIX_ID_RE = re.compile(r"^([A-Za-z]{2,8})([-_])([A-Za-z0-9]+)$")
+
+PII_CATEGORIES = {
+    "key",
+    "email",
+    "phone",
+    "ip_address",
+    "ssn",
+    "credit_card",
+    "person_name",
+    "company",
+    "address",
+}
+
+
+@dataclass
+class MaskConfig:
+    salt: Optional[str] = None
+    keys: List[str] = field(default_factory=list)
+    mask_columns: List[str] = field(default_factory=list)
+    keep_columns: List[str] = field(default_factory=list)
+    scrub_columns: List[str] = field(default_factory=list)
+    jitter: Dict[str, float] = field(default_factory=dict)  # col -> fraction e.g. 0.05
+    jitter_amounts: float = 0.0  # if > 0, auto-jitter detected 'amount' columns
+    shift_dates_days: int = 0  # if != 0, deterministic shift in [-N, +N] days
+    style: str = "realistic"  # "realistic" | "token"
+    preserve_domain: bool = False
+
+
+@dataclass
+class JoinIntegrityCheck:
+    key_column: str
+    tables: List[str]
+    source_distinct_union: int
+    masked_distinct_union: int
+    source_intersection: int
+    masked_intersection: int
+    preserved: bool
+
+
+@dataclass
+class JitterSummary:
+    table: str
+    column: str
+    count: int
+    source_sum: float
+    masked_sum: float
+    sum_delta_pct: float
+    max_row_delta_pct: float
+
+
+@dataclass
+class LeakCheckResult:
+    passed: bool
+    checked_values: int
+    leaks_found: List[Dict[str, str]]
+
+
+@dataclass
+class MaskResult:
+    masked_tables: List[TableData]
+    scans: List[TableScan]
+    column_actions: Dict[str, Dict[str, str]]  # table -> {col -> action:category}
+    join_checks: List[JoinIntegrityCheck]
+    jitter_summaries: List[JitterSummary]
+    leak_check: LeakCheckResult
+    vault: Dict[str, Any]
+    salt_fingerprint: str
+
+
+def _parse_numeric(val: str) -> Optional[Tuple[float, str, int, bool]]:
+    """
+    Parse numeric string preserving currency symbol, decimals, and comma formatting.
+    Returns (float_value, prefix_symbol, decimals, has_commas) or None.
+    """
+    s = val.strip()
+    if not s:
+        return None
+    prefix = ""
+    if s[0] in "$€£₹":
+        prefix = s[0]
+        s = s[1:].strip()
+    has_commas = "," in s
+    clean = s.replace(",", "")
+    if clean.startswith("(") and clean.endswith(")"):
+        clean = "-" + clean[1:-1]
+    try:
+        num = float(clean)
+    except ValueError:
+        return None
+    decimals = 0
+    if "." in clean:
+        decimals = len(clean.split(".", 1)[1])
+    return num, prefix, decimals, has_commas
+
+
+def _format_numeric(val: float, prefix: str, decimals: int, has_commas: bool) -> str:
+    if decimals > 0:
+        formatted = f"{val:,.{decimals}f}" if has_commas else f"{val:.{decimals}f}"
+    else:
+        rounded = int(round(val))
+        formatted = f"{rounded:,d}" if has_commas else str(rounded)
+    if prefix:
+        if formatted.startswith("-"):
+            return f"-{prefix}{formatted[1:]}"
+        return f"{prefix}{formatted}"
+    return formatted
+
+
+class MaskingEngine:
+    """Deterministic multi-table anonymization engine."""
+
+    def __init__(self, config: MaskConfig):
+        self.config = config
+        self.salt = config.salt or secrets.token_hex(16)
+        self.salt_bytes = self.salt.encode("utf-8")
+        # Forward map: (namespace, raw_value) -> masked_value
+        self._forward: Dict[Tuple[str, str], str] = {}
+        # Reverse map: masked_value -> raw_value (for reversible vault / unmask)
+        self._reverse: Dict[str, str] = {}
+        # Raw -> masked lookup for inline free-text replacement (longest-first)
+        self._entity_replacements: Dict[str, str] = {}
+
+    def _digest(self, namespace: str, value: str) -> bytes:
+        msg = f"{namespace}::{value}".encode("utf-8")
+        return hmac.new(self.salt_bytes, msg, hashlib.sha256).digest()
+
+    def _digest_int(self, namespace: str, value: str) -> int:
+        return int.from_bytes(self._digest(namespace, value)[:8], "big")
+
+    def _digest_unit_float(self, namespace: str, value: str) -> float:
+        """Deterministic float in [-1.0, +1.0]."""
+        raw_int = self._digest_int(namespace, value)
+        return (raw_int / ((1 << 64) - 1)) * 2.0 - 1.0
+
+    def pseudonymize(self, category: str, value: str, key_namespace: Optional[str] = None) -> str:
+        raw = value.strip()
+        if not raw:
+            return value
+
+        # Shared namespace for declared join keys so identical values across tables map identically
+        ns = f"key:{key_namespace}" if key_namespace else f"cat:{category}"
+        cache_key = (ns, raw)
+        if cache_key in self._forward:
+            return self._forward[cache_key]
+
+        h = self._digest(ns, raw)
+        hex_short = h.hex()[:8].upper()
+        n1 = int.from_bytes(h[0:4], "big")
+        n2 = int.from_bytes(h[4:8], "big")
+        n3 = int.from_bytes(h[8:12], "big")
+
+        style = self.config.style
+
+        if category == "email":
+            local = f"user_{h.hex()[:8]}"
+            if self.config.preserve_domain and "@" in raw:
+                domain = raw.split("@", 1)[1].lower()
+            else:
+                domain = "example.invalid"
+            masked = f"{local}@{domain}"
+        elif category == "phone":
+            # FCC/ITU reserved safe fictional range: +1-555-01XX-XXXX
+            mid = 100 + (n1 % 100)  # 0100..0199
+            tail = n2 % 10000
+            masked = f"+1-555-0{mid}-{tail:04d}"
+        elif category == "ip_address":
+            # RFC 5737 TEST-NET-1 (192.0.2.0/24) and TEST-NET-2 (198.51.100.0/24)
+            net = "192.0.2" if (n1 % 2 == 0) else "198.51.100"
+            host = 1 + (n2 % 253)
+            masked = f"{net}.{host}"
+        elif category == "ssn":
+            # Safe invalid SSN prefix 900-999
+            p1 = 900 + (n1 % 99)
+            p2 = 10 + (n2 % 89)
+            p3 = 1000 + (n3 % 8999)
+            masked = f"{p1}-{p2}-{p3}"
+        elif category == "credit_card":
+            masked = f"CARD-MASKED-{hex_short[:4]}-{hex_short[4:8]}"
+        elif category == "person_name":
+            if style == "token":
+                masked = f"PERSON_{hex_short}"
+            else:
+                first = FIRST_NAMES[n1 % len(FIRST_NAMES)]
+                last = LAST_NAMES[n2 % len(LAST_NAMES)]
+                candidate = f"{first} {last}"
+                # Guarantee zero collisions for different raw people
+                if candidate in self._reverse and self._reverse[candidate] != raw:
+                    candidate = f"{first} {last} ({hex_short[:4]})"
+                masked = candidate
+        elif category == "company":
+            if style == "token":
+                masked = f"ORG_{hex_short}"
+            else:
+                p = COMPANY_PREFIX[n1 % len(COMPANY_PREFIX)]
+                s = COMPANY_SUFFIX[n2 % len(COMPANY_SUFFIX)]
+                candidate = f"{p} {s}"
+                if candidate in self._reverse and self._reverse[candidate] != raw:
+                    candidate = f"{p} {s} {hex_short[:3]}"
+                masked = candidate
+        elif category == "address":
+            if style == "token":
+                masked = f"ADDR_{hex_short}"
+            else:
+                num = 100 + (n1 % 8900)
+                st = STREET_NAMES[n2 % len(STREET_NAMES)]
+                st_type = STREET_TYPES[n3 % len(STREET_TYPES)]
+                masked = f"{num} {st} {st_type}"
+        elif category == "key":
+            m_pref = PREFIX_ID_RE.match(raw)
+            if m_pref:
+                masked = f"{m_pref.group(1).upper()}{m_pref.group(2)}{hex_short[:6]}"
+            elif raw.isdigit():
+                # Preserve numeric-looking ID width (>= 6 digits)
+                width = max(6, len(raw))
+                mod = 10 ** min(width, 12)
+                base_val = 10 ** (min(width, 12) - 1)
+                num_id = base_val + (n1 % (mod - base_val))
+                masked = str(num_id)
+            else:
+                masked = f"KEY_{hex_short}"
+        else:
+            masked = f"MASK_{hex_short}"
+
+        self._forward[cache_key] = masked
+        self._reverse[masked] = raw
+        if len(raw) >= 4:
+            self._entity_replacements[raw] = masked
+        return masked
+
+    def jitter_value(self, table_name: str, row_idx: int, col: str, raw: str, pct: float) -> Tuple[str, Optional[Tuple[float, float]]]:
+        parsed = _parse_numeric(raw)
+        if parsed is None or pct <= 0:
+            return raw, None
+        orig, prefix, decimals, has_commas = parsed
+        unit = self._digest_unit_float(f"jitter:{table_name}:{col}", f"{row_idx}:{raw}")
+        factor = 1.0 + (unit * pct)
+        new_val = orig * factor
+        formatted = _format_numeric(new_val, prefix, decimals, has_commas)
+        # Re-parse formatted so audit stats match exact written output
+        written_parsed = _parse_numeric(formatted)
+        written_val = written_parsed[0] if written_parsed else new_val
+        return formatted, (orig, written_val)
+
+    def shift_date(self, value: str, entity_seed: str, max_days: int) -> str:
+        s = value.strip()
+        if not s or max_days == 0:
+            return value
+        # Support YYYY-MM-DD and YYYY-MM-DD[T ]HH:MM:SS
+        for fmt in ("%Y-%m-%d", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%d %H:%M:%S"):
+            try:
+                dt = datetime.strptime(s[:19], fmt)
+                span = 2 * abs(max_days) + 1
+                offset = (self._digest_int("date_shift", entity_seed) % span) - abs(max_days)
+                if offset == 0:
+                    offset = 1
+                shifted = dt + timedelta(days=offset)
+                suffix = s[19:] if len(s) > 19 and fmt != "%Y-%m-%d" else ""
+                return shifted.strftime(fmt) + suffix
+            except ValueError:
+                continue
+        return value
+
+    def scrub_free_text(self, text: str) -> str:
+        if not text:
+            return text
+        out = text
+
+        # 1. Replace any already-known entities (names, keys, emails) first, longest-first
+        if self._entity_replacements:
+            for raw_ent in sorted(self._entity_replacements.keys(), key=len, reverse=True):
+                if raw_ent in out:
+                    out = out.replace(raw_ent, self._entity_replacements[raw_ent])
+
+        # 2. Regex-replace remaining embedded PII patterns deterministically
+        out = EMAIL_RE.sub(lambda m: self.pseudonymize("email", m.group(0)), out)
+        out = SSN_RE.sub(lambda m: self.pseudonymize("ssn", m.group(0)), out)
+        out = IPV4_RE.sub(lambda m: self.pseudonymize("ip_address", m.group(0)), out)
+        out = IBAN_RE.sub(lambda m: self.pseudonymize("credit_card", m.group(0)), out)
+
+        def _repl_phone(m: re.Match) -> str:
+            tok = m.group(0)
+            if DATE_ISO_RE.match(tok.strip()):
+                return tok
+            return self.pseudonymize("phone", tok)
+
+        out = PHONE_RE.sub(_repl_phone, out)
+
+        def _repl_card(m: re.Match) -> str:
+            tok = m.group(0)
+            digits = re.sub(r"\D", "", tok)
+            if luhn_valid(digits):
+                return self.pseudonymize("credit_card", tok)
+            return tok
+
+        out = CARD_RE.sub(_repl_card, out)
+        return out
+
+    def process_tables(self, tables: List[TableData]) -> MaskResult:
+        keep_set = set(self.config.keep_columns)
+        key_set = set(self.config.keys)
+        force_mask = set(self.config.mask_columns)
+        force_scrub = set(self.config.scrub_columns)
+
+        scans: List[TableScan] = [scan_table(t, explicit_keys=self.config.keys) for t in tables]
+
+        # Build per-table column plan: col -> (action, category)
+        plans: Dict[str, Dict[str, Tuple[str, str]]] = {}
+        column_actions_summary: Dict[str, Dict[str, str]] = {}
+
+        for table, scan in zip(tables, scans):
+            finding_by_col: Dict[str, ColumnFinding] = {f.column: f for f in scan.findings}
+            t_plan: Dict[str, Tuple[str, str]] = {}
+            t_summary: Dict[str, str] = {}
+
+            for col in table.columns:
+                if col in keep_set:
+                    t_plan[col] = ("keep", "explicit_keep")
+                    t_summary[col] = "keep"
+                    continue
+                if col in key_set:
+                    t_plan[col] = ("pseudonymize", "key")
+                    t_summary[col] = "pseudonymize:key"
+                    continue
+                if col in force_scrub:
+                    t_plan[col] = ("scrub_text", "free_text")
+                    t_summary[col] = "scrub_text:free_text"
+                    continue
+                if col in force_mask:
+                    cat = finding_by_col[col].category if col in finding_by_col else "generic"
+                    t_plan[col] = ("pseudonymize", cat)
+                    t_summary[col] = f"pseudonymize:{cat}"
+                    continue
+                if col in self.config.jitter:
+                    t_plan[col] = ("jitter", "amount")
+                    t_summary[col] = f"jitter:{self.config.jitter[col]:.2%}"
+                    continue
+
+                f = finding_by_col.get(col)
+                if f is None:
+                    t_plan[col] = ("keep", "safe")
+                    t_summary[col] = "keep"
+                elif f.category in PII_CATEGORIES:
+                    t_plan[col] = ("pseudonymize", f.category)
+                    t_summary[col] = f"pseudonymize:{f.category}"
+                elif f.category == "free_text":
+                    t_plan[col] = ("scrub_text", "free_text")
+                    t_summary[col] = "scrub_text:free_text"
+                elif f.category == "amount" and self.config.jitter_amounts > 0:
+                    t_plan[col] = ("jitter", "amount")
+                    t_summary[col] = f"jitter:{self.config.jitter_amounts:.2%}"
+                elif f.category == "date" and self.config.shift_dates_days != 0:
+                    t_plan[col] = ("shift_date", "date")
+                    t_summary[col] = f"shift_date:+/-{abs(self.config.shift_dates_days)}d"
+                else:
+                    t_plan[col] = ("keep", f.category)
+                    t_summary[col] = "keep"
+
+            plans[table.name] = t_plan
+            column_actions_summary[table.name] = t_summary
+
+        # Pass 1: Pseudonymize all structured PII/key columns first so entity map is complete
+        # before free-text columns are scrubbed in Pass 2.
+        masked_tables: List[TableData] = []
+        jitter_stats: Dict[Tuple[str, str], List[Tuple[float, float]]] = {}
+
+        for table in tables:
+            t_plan = plans[table.name]
+            # Pick a primary key column present in this table for consistent per-entity date shifting
+            date_key_col = next((k for k in self.config.keys if k in table.columns), None)
+            new_rows: List[Dict[str, str]] = []
+
+            for row_idx, row in enumerate(table.rows):
+                new_row: Dict[str, str] = {}
+                entity_seed = (
+                    f"{date_key_col}:{row.get(date_key_col, '')}"
+                    if date_key_col and row.get(date_key_col, "").strip()
+                    else "global"
+                )
+                for col in table.columns:
+                    val = row.get(col, "")
+                    action, cat = t_plan[col]
+                    if action == "pseudonymize":
+                        key_ns = col if cat == "key" else None
+                        new_row[col] = self.pseudonymize(cat, val, key_namespace=key_ns)
+                    elif action == "jitter":
+                        pct = self.config.jitter.get(col, self.config.jitter_amounts)
+                        j_val, pair = self.jitter_value(table.name, row_idx, col, val, pct)
+                        new_row[col] = j_val
+                        if pair is not None:
+                            jitter_stats.setdefault((table.name, col), []).append(pair)
+                    elif action == "shift_date":
+                        new_row[col] = self.shift_date(val, entity_seed, self.config.shift_dates_days)
+                    else:
+                        new_row[col] = val
+                new_rows.append(new_row)
+
+            masked_tables.append(
+                TableData(
+                    name=table.name,
+                    path=table.path,
+                    fmt=table.fmt,
+                    columns=list(table.columns),
+                    rows=new_rows,
+                )
+            )
+
+        # Pass 2: Scrub free-text columns using complete cross-table entity map + regexes
+        for m_table in masked_tables:
+            t_plan = plans[m_table.name]
+            scrub_cols = [c for c, (act, _) in t_plan.items() if act == "scrub_text"]
+            if not scrub_cols:
+                continue
+            for row in m_table.rows:
+                for col in scrub_cols:
+                    row[col] = self.scrub_free_text(row.get(col, ""))
+
+        # Compute Join Integrity Checks across all declared keys
+        join_checks: List[JoinIntegrityCheck] = []
+        for kcol in self.config.keys:
+            src_sets: List[Set[str]] = []
+            msk_sets: List[Set[str]] = []
+            participating: List[str] = []
+            for s_t, m_t in zip(tables, masked_tables):
+                if kcol in s_t.columns:
+                    participating.append(s_t.name)
+                    src_sets.append({r.get(kcol, "").strip() for r in s_t.rows if r.get(kcol, "").strip()})
+                    msk_sets.append({r.get(kcol, "").strip() for r in m_t.rows if r.get(kcol, "").strip()})
+            if participating:
+                src_union = set().union(*src_sets)
+                msk_union = set().union(*msk_sets)
+                src_inter = set.intersection(*src_sets) if len(src_sets) > 1 else src_union
+                msk_inter = set.intersection(*msk_sets) if len(msk_sets) > 1 else msk_union
+                join_checks.append(
+                    JoinIntegrityCheck(
+                        key_column=kcol,
+                        tables=participating,
+                        source_distinct_union=len(src_union),
+                        masked_distinct_union=len(msk_union),
+                        source_intersection=len(src_inter),
+                        masked_intersection=len(msk_inter),
+                        preserved=(len(src_union) == len(msk_union) and len(src_inter) == len(msk_inter)),
+                    )
+                )
+
+        # Compute Jitter Summaries
+        jitter_summaries: List[JitterSummary] = []
+        for (tname, col), pairs in sorted(jitter_stats.items()):
+            src_sum = sum(p[0] for p in pairs)
+            msk_sum = sum(p[1] for p in pairs)
+            sum_delta = ((msk_sum - src_sum) / src_sum * 100.0) if src_sum != 0 else 0.0
+            max_row_delta = max(
+                (abs(p[1] - p[0]) / abs(p[0]) * 100.0) if p[0] != 0 else 0.0
+                for p in pairs
+            )
+            jitter_summaries.append(
+                JitterSummary(
+                    table=tname,
+                    column=col,
+                    count=len(pairs),
+                    source_sum=round(src_sum, 2),
+                    masked_sum=round(msk_sum, 2),
+                    sum_delta_pct=round(sum_delta, 3),
+                    max_row_delta_pct=round(max_row_delta, 3),
+                )
+            )
+
+        # Verify zero leaked raw PII values in masked outputs
+        leak_check = verify_no_leaks(tables, masked_tables, plans)
+
+        salt_fp = hashlib.sha256(self.salt_bytes).hexdigest()[:12]
+        vault = {
+            "version": "1.0",
+            "salt_fingerprint": salt_fp,
+            "keys": list(self.config.keys),
+            "reverse_map": dict(sorted(self._reverse.items())),
+        }
+
+        return MaskResult(
+            masked_tables=masked_tables,
+            scans=scans,
+            column_actions=column_actions_summary,
+            join_checks=join_checks,
+            jitter_summaries=jitter_summaries,
+            leak_check=leak_check,
+            vault=vault,
+            salt_fingerprint=salt_fp,
+        )
+
+
+def verify_no_leaks(
+    source_tables: List[TableData],
+    masked_tables: List[TableData],
+    plans: Optional[Dict[str, Dict[str, Tuple[str, str]]]] = None,
+) -> LeakCheckResult:
+    """Confirm no raw pseudonymized values appear anywhere in masked outputs."""
+    sensitive_raw: Set[str] = set()
+    for s_t in source_tables:
+        t_plan = plans.get(s_t.name, {}) if plans else {}
+        if plans is None:
+            scan = scan_table(s_t)
+            target_cols = {f.column for f in scan.findings if f.category in PII_CATEGORIES}
+        else:
+            target_cols = {c for c, (act, _) in t_plan.items() if act == "pseudonymize"}
+        for row in s_t.rows:
+            for col in target_cols:
+                v = row.get(col, "").strip()
+                if len(v) >= 4:
+                    sensitive_raw.add(v)
+
+    leaks: List[Dict[str, str]] = []
+    for m_t in masked_tables:
+        for r_idx, row in enumerate(m_t.rows, start=1):
+            for col, cell in row.items():
+                if not cell:
+                    continue
+                for secret in sensitive_raw:
+                    if secret in cell:
+                        leaks.append(
+                            {
+                                "table": m_t.name,
+                                "row": str(r_idx),
+                                "column": col,
+                                "detail": f"Masked cell still contains raw value of length {len(secret)}",
+                            }
+                        )
+                        if len(leaks) >= 25:
+                            return LeakCheckResult(False, len(sensitive_raw), leaks)
+
+    return LeakCheckResult(len(leaks) == 0, len(sensitive_raw), leaks)
+
+
+def unmask_rows(
+    table: TableData,
+    vault: Dict[str, Any],
+    columns: Optional[List[str]] = None,
+) -> Tuple[TableData, int]:
+    """
+    Replace pseudonymized tokens inside a table (including free-text cells) back
+    to original values using a local vault file.
+    """
+    reverse_map: Dict[str, str] = vault.get("reverse_map", {})
+    if not reverse_map:
+        return table, 0
+
+    target_cols = set(columns) if columns else set(table.columns)
+    ordered_tokens = sorted(reverse_map.keys(), key=len, reverse=True)
+    replacements_made = 0
+    new_rows: List[Dict[str, str]] = []
+
+    for row in table.rows:
+        new_row = dict(row)
+        for col in table.columns:
+            if col not in target_cols:
+                continue
+            val = new_row.get(col, "")
+            if not val:
+                continue
+            if val in reverse_map:
+                new_row[col] = reverse_map[val]
+                replacements_made += 1
+            else:
+                updated = val
+                for tok in ordered_tokens:
+                    if tok in updated:
+                        updated = updated.replace(tok, reverse_map[tok])
+                        replacements_made += 1
+                new_row[col] = updated
+        new_rows.append(new_row)
+
+    return (
+        TableData(
+            name=table.name,
+            path=table.path,
+            fmt=table.fmt,
+            columns=list(table.columns),
+            rows=new_rows,
+        ),
+        replacements_made,
+    )

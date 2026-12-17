@@ -1,0 +1,29 @@
+name: "safe-table PII Gate"
+description: "Scan CSV/TSV/JSON/JSONL datasets in pull requests for raw PII before merging"
+branding:
+  icon: "shield"
+  color: "green"
+
+inputs:
+  path:
+    description: "Directory or file path to scan for PII"
+    required: false
+    default: "."
+  fail-on-pii:
+    description: "Fail workflow if PII columns or inline PII are detected"
+    required: false
+    default: "true"
+
+runs:
+  using: "composite"
+  steps:
+    - name: Run safe-table scan
+      shell: bash
+      env:
+        PYTHONPATH: ${{ github.action_path }}
+      run: |
+        ARGS=("scan" "${{ inputs.path }}")
+        if [ "${{ inputs.fail-on-pii }}" = "true" ]; then
+          ARGS+=("--fail-on-pii")
+        fi
+        python3 -m safe_table "${ARGS[@]}"

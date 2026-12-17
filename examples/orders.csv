@@ -1,0 +1,8 @@
+order_id,customer_id,order_date,product,quantity,amount_usd,status
+ORD-5001,CUST-1001,2025-01-20,Analytics Suite,12,18000.00,completed
+ORD-5002,CUST-1001,2025-03-15,Data Connector,4,4200.00,completed
+ORD-5003,CUST-1002,2025-02-10,Analytics Suite,5,7500.00,completed
+ORD-5004,CUST-1003,2025-02-28,Enterprise Pack,20,32000.00,completed
+ORD-5005,CUST-1003,2025-04-02,Support Addon,1,3500.00,refunded
+ORD-5006,CUST-1004,2025-03-14,Starter Seat,3,1950.00,completed
+ORD-5007,CUST-1005,2025-04-01,Analytics Suite,8,12000.00,completed

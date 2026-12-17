@@ -1,0 +1,6 @@
+customer_id,full_name,email,phone,company,city,signup_date,ip_address,annual_revenue,tier
+CUST-1001,Ananya Sharma,ananya.sharma@northwind-demo.example,+1-555-010-2001,Northwind Retail,Bengaluru,2025-01-12,203.0.113.10,145000.00,Enterprise
+CUST-1002,Marcus Reed,m.reed@contoso-demo.example,+1-555-010-2002,Contoso Freight,London,2025-02-04,203.0.113.22,82400.50,Pro
+CUST-1003,Sofia Alvarez,sofia@fabrikam-demo.example,+1-555-010-2003,Fabrikam Foods,Austin,2025-02-19,203.0.113.35,210500.00,Enterprise
+CUST-1004,Kenji Takahashi,kenji@tailspin-demo.example,+1-555-010-2004,Tailspin Mobility,Tokyo,2025-03-08,203.0.113.48,39200.00,Starter
+CUST-1005,Elena Novak,elena.novak@woodgrove-demo.example,+1-555-010-2005,Woodgrove Health,Berlin,2025-03-21,203.0.113.59,118750.25,Pro
