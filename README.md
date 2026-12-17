@@ -4,6 +4,12 @@
 
 A **100% offline, zero-dependency Python CLI & library** that anonymizes relational datasets (`CSV`, `TSV`, `JSON`, `JSONL`) for LLMs, vendors, and BI demos **without breaking your SQL joins, group-bys, or date intervals**.
 
+<p align="center">
+  <img src="docs/demo.gif" alt="safe-table CLI demo: scan, join-preserving mask, verify, and unmask" width="840" />
+</p>
+
+> **Documentation & Interactive Examples:** Read the **[Detailed Usage Guide (`docs/USAGE.md`)](docs/USAGE.md)** (every CLI flag, ChatGPT/Claude playbook & vault checklist), explore the pre-executed **[Jupyter Walkthrough (`examples/walkthrough.ipynb`)](examples/walkthrough.ipynb)** on 195 sample rows (`55` customers, `85` orders, `55` support tickets), or copy the reusable **[Team Policy (`examples/policy.json`)](examples/policy.json)**.
+
 ## Why safe-table?
 
 Data analysts constantly want to explore real CSV exports in ChatGPT, Claude, Codex, or share sample extracts with contractors—but naive find-and-replace destroys foreign keys (`orders.csv` no longer joins to `customers.csv`), misses embedded emails inside free-text `notes` columns, and makes it impossible to map AI findings back to real accounts.
@@ -26,7 +32,7 @@ cd safe-table
 # 1. Scan linked CSVs for PII and auto-detect shared join keys
 python -m safe_table scan examples/
 
-# 2. Anonymize all 3 tables together while preserving customer_id joins
+# 2. Anonymize all 3 linked tables together (or use --config examples/policy.json)
 python -m safe_table mask examples/customers.csv examples/orders.csv examples/support_tickets.csv   --keys customer_id   --jitter-amounts 0.05   --shift-dates 14   --out masked/   --vault .safe-table-vault.json   --report audit_report.html
 
 # 3. Independently verify zero raw PII values leaked into masked/
@@ -52,6 +58,16 @@ safe-table scan examples/
 
 **Masked output (joins cleanly to masked `customers.csv` and `orders.csv`):**
 > `TKT-901,CUST-4E81A2,2025-02-09,high,Spoke with Owen Mehta at user_7c3f9a10@example.invalid (+1-555-0184-3192) regarding CUST-4E81A2 SSO login from 192.0.2.88.`
+
+---
+
+## Visual Audit Report (`--report audit_report.html`)
+
+Every `mask` run can output a self-contained HTML audit report to attach to InfoSec/IT tickets—proving **0 raw PII leaks**, **100% cross-table join preservation**, and exact numeric sum drift:
+
+<p align="center">
+  <img src="docs/audit-report-preview.png" alt="safe-table HTML audit report preview" width="840" />
+</p>
 
 ---
 

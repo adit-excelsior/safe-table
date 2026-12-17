@@ -1,0 +1,26 @@
+{
+  "keys": [
+    "customer_id"
+  ],
+  "mask_columns": [
+    "full_name",
+    "company"
+  ],
+  "keep_columns": [
+    "tier",
+    "product",
+    "status",
+    "priority",
+    "city"
+  ],
+  "scrub_columns": [
+    "agent_notes"
+  ],
+  "jitter": {
+    "annual_revenue": 0.05,
+    "amount_usd": 0.05
+  },
+  "shift_dates_days": 14,
+  "style": "realistic",
+  "preserve_domain": false
+}
