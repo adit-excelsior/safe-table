@@ -79,9 +79,12 @@ class TestSafeTable(unittest.TestCase):
         self.assertNotIn("ananya.sharma@northwind-demo.example", note0)
         self.assertNotIn("203.0.113.10", note0)
         self.assertNotIn("CUST-1001", note0)
-        # And replaced CUST-1001 inside agent_notes with the EXACT same masked customer_id!
+        # And replaced CUST-1001, email, phone, and IP inside agent_notes with the EXACT same pseudonyms!
         masked_c1 = m_cust.rows[0]["customer_id"]
         self.assertIn(masked_c1, note0)
+        self.assertIn(m_cust.rows[0]["email"], note0)
+        self.assertIn(m_cust.rows[0]["phone"], note0)
+        self.assertIn(m_cust.rows[0]["ip_address"], note0)
 
     def test_jitter_bounds_and_determinism(self):
         cfg = MaskConfig(
@@ -234,6 +237,43 @@ class TestSafeTable(unittest.TestCase):
         leak_res = verify_no_leaks([self.customers], [self.customers])
         self.assertFalse(leak_res.passed)
         self.assertGreater(len(leak_res.leaks_found), 0)
+
+
+
+    def test_example_datasets_scale_and_policy_config(self):
+        self.assertGreaterEqual(len(self.customers.rows), 50)
+        self.assertGreaterEqual(len(self.orders.rows), 50)
+        self.assertGreaterEqual(len(self.tickets.rows), 50)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            out_dir = tmp_path / "masked"
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = cli.main(
+                    [
+                        "mask",
+                        str(self.examples_dir),
+                        "--config", str(self.examples_dir / "policy.json"),
+                        "--salt", "policy-test-salt",
+                        "--out", str(out_dir),
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            self.assertIn("PASS (0 leaks)", buf.getvalue())
+            # Ensure policy.json was skipped as a table input and all 3 CSVs were masked
+            self.assertTrue((out_dir / "customers.csv").exists())
+            self.assertTrue((out_dir / "orders.csv").exists())
+            self.assertTrue((out_dir / "support_tickets.csv").exists())
+            self.assertFalse((out_dir / "policy.json").exists())
+
+    def test_walkthrough_notebook_valid_nbformat(self):
+        nb_path = self.examples_dir / "walkthrough.ipynb"
+        nb = json.loads(nb_path.read_text(encoding="utf-8"))
+        self.assertEqual(nb.get("nbformat"), 4)
+        code_cells = [c for c in nb.get("cells", []) if c.get("cell_type") == "code"]
+        self.assertGreaterEqual(len(code_cells), 6)
+        self.assertTrue(all(c.get("outputs") for c in code_cells))
 
 
 if __name__ == "__main__":

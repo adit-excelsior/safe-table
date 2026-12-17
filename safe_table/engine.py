@@ -179,6 +179,8 @@ class MaskingEngine:
         self._reverse: Dict[str, str] = {}
         # Raw -> masked lookup for inline free-text replacement (longest-first)
         self._entity_replacements: Dict[str, str] = {}
+        # Raw sensitive values from input tables that must never be emitted as pseudonyms
+        self._forbidden_raw: Set[str] = set()
 
     def _digest(self, namespace: str, value: str) -> bytes:
         msg = f"{namespace}::{value}".encode("utf-8")
@@ -203,83 +205,90 @@ class MaskingEngine:
         if cache_key in self._forward:
             return self._forward[cache_key]
 
-        h = self._digest(ns, raw)
-        hex_short = h.hex()[:8].upper()
-        n1 = int.from_bytes(h[0:4], "big")
-        n2 = int.from_bytes(h[4:8], "big")
-        n3 = int.from_bytes(h[8:12], "big")
-
         style = self.config.style
+        masked = ""
+        for attempt in range(16):
+            seed_val = raw if attempt == 0 else f"{raw}#collision#{attempt}"
+            h = self._digest(ns, seed_val)
+            hex_short = h.hex()[:8].upper()
+            n1 = int.from_bytes(h[0:4], "big")
+            n2 = int.from_bytes(h[4:8], "big")
+            n3 = int.from_bytes(h[8:12], "big")
 
-        if category == "email":
-            local = f"user_{h.hex()[:8]}"
-            if self.config.preserve_domain and "@" in raw:
-                domain = raw.split("@", 1)[1].lower()
+            if category == "email":
+                local = f"user_{h.hex()[:8]}"
+                if self.config.preserve_domain and "@" in raw:
+                    domain = raw.split("@", 1)[1].lower()
+                else:
+                    domain = "example.invalid"
+                candidate = f"{local}@{domain}"
+            elif category == "phone":
+                mid = 100 + (n1 % 100)  # 0100..0199
+                tail = n2 % 10000
+                candidate = f"+1-555-0{mid}-{tail:04d}"
+            elif category == "ip_address":
+                net = "192.0.2" if (n1 % 2 == 0) else "198.51.100"
+                host = 1 + (n2 % 253)
+                candidate = f"{net}.{host}"
+            elif category == "ssn":
+                p1 = 900 + (n1 % 99)
+                p2 = 10 + (n2 % 89)
+                p3 = 1000 + (n3 % 8999)
+                candidate = f"{p1}-{p2}-{p3}"
+            elif category == "credit_card":
+                candidate = f"CARD-MASKED-{hex_short[:4]}-{hex_short[4:8]}"
+            elif category == "person_name":
+                if style == "token":
+                    candidate = f"PERSON_{hex_short}"
+                else:
+                    first = FIRST_NAMES[n1 % len(FIRST_NAMES)]
+                    last = LAST_NAMES[n2 % len(LAST_NAMES)]
+                    candidate = f"{first} {last}"
+                    if attempt >= 4:
+                        candidate = f"{first} {last} ({hex_short[:4]})"
+            elif category == "company":
+                if style == "token":
+                    candidate = f"ORG_{hex_short}"
+                else:
+                    p = COMPANY_PREFIX[n1 % len(COMPANY_PREFIX)]
+                    s = COMPANY_SUFFIX[n2 % len(COMPANY_SUFFIX)]
+                    candidate = f"{p} {s}"
+                    if attempt >= 4:
+                        candidate = f"{p} {s} {hex_short[:3]}"
+            elif category == "address":
+                if style == "token":
+                    candidate = f"ADDR_{hex_short}"
+                else:
+                    num = 100 + (n1 % 8900)
+                    st = STREET_NAMES[n2 % len(STREET_NAMES)]
+                    st_type = STREET_TYPES[n3 % len(STREET_TYPES)]
+                    candidate = f"{num} {st} {st_type}"
+            elif category == "key":
+                m_pref = PREFIX_ID_RE.match(raw)
+                if m_pref:
+                    candidate = f"{m_pref.group(1).upper()}{m_pref.group(2)}{hex_short[:6]}"
+                elif raw.isdigit():
+                    width = max(6, len(raw))
+                    mod = 10 ** min(width, 12)
+                    base_val = 10 ** (min(width, 12) - 1)
+                    num_id = base_val + (n1 % (mod - base_val))
+                    candidate = str(num_id)
+                else:
+                    candidate = f"KEY_{hex_short}"
             else:
-                domain = "example.invalid"
-            masked = f"{local}@{domain}"
-        elif category == "phone":
-            # FCC/ITU reserved safe fictional range: +1-555-01XX-XXXX
-            mid = 100 + (n1 % 100)  # 0100..0199
-            tail = n2 % 10000
-            masked = f"+1-555-0{mid}-{tail:04d}"
-        elif category == "ip_address":
-            # RFC 5737 TEST-NET-1 (192.0.2.0/24) and TEST-NET-2 (198.51.100.0/24)
-            net = "192.0.2" if (n1 % 2 == 0) else "198.51.100"
-            host = 1 + (n2 % 253)
-            masked = f"{net}.{host}"
-        elif category == "ssn":
-            # Safe invalid SSN prefix 900-999
-            p1 = 900 + (n1 % 99)
-            p2 = 10 + (n2 % 89)
-            p3 = 1000 + (n3 % 8999)
-            masked = f"{p1}-{p2}-{p3}"
-        elif category == "credit_card":
-            masked = f"CARD-MASKED-{hex_short[:4]}-{hex_short[4:8]}"
-        elif category == "person_name":
-            if style == "token":
-                masked = f"PERSON_{hex_short}"
-            else:
-                first = FIRST_NAMES[n1 % len(FIRST_NAMES)]
-                last = LAST_NAMES[n2 % len(LAST_NAMES)]
-                candidate = f"{first} {last}"
-                # Guarantee zero collisions for different raw people
-                if candidate in self._reverse and self._reverse[candidate] != raw:
-                    candidate = f"{first} {last} ({hex_short[:4]})"
-                masked = candidate
-        elif category == "company":
-            if style == "token":
-                masked = f"ORG_{hex_short}"
-            else:
-                p = COMPANY_PREFIX[n1 % len(COMPANY_PREFIX)]
-                s = COMPANY_SUFFIX[n2 % len(COMPANY_SUFFIX)]
-                candidate = f"{p} {s}"
-                if candidate in self._reverse and self._reverse[candidate] != raw:
-                    candidate = f"{p} {s} {hex_short[:3]}"
-                masked = candidate
-        elif category == "address":
-            if style == "token":
-                masked = f"ADDR_{hex_short}"
-            else:
-                num = 100 + (n1 % 8900)
-                st = STREET_NAMES[n2 % len(STREET_NAMES)]
-                st_type = STREET_TYPES[n3 % len(STREET_TYPES)]
-                masked = f"{num} {st} {st_type}"
-        elif category == "key":
-            m_pref = PREFIX_ID_RE.match(raw)
-            if m_pref:
-                masked = f"{m_pref.group(1).upper()}{m_pref.group(2)}{hex_short[:6]}"
-            elif raw.isdigit():
-                # Preserve numeric-looking ID width (>= 6 digits)
-                width = max(6, len(raw))
-                mod = 10 ** min(width, 12)
-                base_val = 10 ** (min(width, 12) - 1)
-                num_id = base_val + (n1 % (mod - base_val))
-                masked = str(num_id)
-            else:
-                masked = f"KEY_{hex_short}"
-        else:
-            masked = f"MASK_{hex_short}"
+                candidate = f"MASK_{hex_short}"
+
+            # Reject candidate if it collides with another masked entity OR with any raw input value
+            if candidate == raw:
+                continue
+            if candidate in self._forbidden_raw:
+                continue
+            if candidate in self._reverse and self._reverse[candidate] != raw:
+                continue
+            masked = candidate
+            break
+        if not masked:
+            masked = f"{category.upper()}_{self._digest(ns, raw).hex()[:10].upper()}"
 
         self._forward[cache_key] = masked
         self._reverse[masked] = raw
@@ -331,15 +340,22 @@ class MaskingEngine:
                 if raw_ent in out:
                     out = out.replace(raw_ent, self._entity_replacements[raw_ent])
 
-        # 2. Regex-replace remaining embedded PII patterns deterministically
-        out = EMAIL_RE.sub(lambda m: self.pseudonymize("email", m.group(0)), out)
-        out = SSN_RE.sub(lambda m: self.pseudonymize("ssn", m.group(0)), out)
-        out = IPV4_RE.sub(lambda m: self.pseudonymize("ip_address", m.group(0)), out)
-        out = IBAN_RE.sub(lambda m: self.pseudonymize("credit_card", m.group(0)), out)
+        # 2. Regex-replace remaining embedded PII patterns deterministically,
+        #    skipping tokens already pseudonymized in Pass 1 (present in self._reverse).
+        def _mask_if_raw(cat: str, m: re.Match) -> str:
+            tok = m.group(0)
+            if tok in self._reverse:
+                return tok
+            return self.pseudonymize(cat, tok)
+
+        out = EMAIL_RE.sub(lambda m: _mask_if_raw("email", m), out)
+        out = SSN_RE.sub(lambda m: _mask_if_raw("ssn", m), out)
+        out = IPV4_RE.sub(lambda m: _mask_if_raw("ip_address", m), out)
+        out = IBAN_RE.sub(lambda m: _mask_if_raw("credit_card", m), out)
 
         def _repl_phone(m: re.Match) -> str:
             tok = m.group(0)
-            if DATE_ISO_RE.match(tok.strip()):
+            if DATE_ISO_RE.match(tok.strip()) or tok in self._reverse:
                 return tok
             return self.pseudonymize("phone", tok)
 
@@ -417,6 +433,16 @@ class MaskingEngine:
 
             plans[table.name] = t_plan
             column_actions_summary[table.name] = t_summary
+
+        # Pre-collect all raw values slated for pseudonymization so synthetic outputs never collide with raw data
+        for table in tables:
+            t_plan = plans[table.name]
+            pseudo_cols = [c for c, (act, _) in t_plan.items() if act == "pseudonymize"]
+            for row in table.rows:
+                for col in pseudo_cols:
+                    rv = row.get(col, "").strip()
+                    if rv:
+                        self._forbidden_raw.add(rv)
 
         # Pass 1: Pseudonymize all structured PII/key columns first so entity map is complete
         # before free-text columns are scrubbed in Pass 2.
@@ -567,14 +593,21 @@ def verify_no_leaks(
                 if len(v) >= 4:
                     sensitive_raw.add(v)
 
+    # Pre-compile boundary-aware regexes so random hex suffixes (e.g. CUST-1051DA)
+    # do not false-positive on shorter keys (e.g. CUST-1051).
+    secret_patterns = [
+        (s, re.compile(rf"(?<![A-Za-z0-9]){re.escape(s)}(?![A-Za-z0-9])"))
+        for s in sensitive_raw
+    ]
+
     leaks: List[Dict[str, str]] = []
     for m_t in masked_tables:
         for r_idx, row in enumerate(m_t.rows, start=1):
             for col, cell in row.items():
                 if not cell:
                     continue
-                for secret in sensitive_raw:
-                    if secret in cell:
+                for secret, pat in secret_patterns:
+                    if secret in cell and pat.search(cell):
                         leaks.append(
                             {
                                 "table": m_t.name,

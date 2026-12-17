@@ -109,6 +109,16 @@ def save_table(table: TableData, dest: Path) -> None:
         dest.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
 
 
+def _is_json_table_array(path: Path) -> bool:
+    """Return True if a .json file starts with a JSON array '[' (tabular records), skipping config/vault objects."""
+    try:
+        with path.open("r", encoding="utf-8-sig") as fh:
+            chunk = fh.read(2048).lstrip()
+            return chunk.startswith("[")
+    except OSError:
+        return False
+
+
 def discover_table_files(paths: List[Path]) -> List[Path]:
     supported = {".csv", ".tsv", ".json", ".jsonl", ".ndjson"}
     found: List[Path] = []
@@ -122,6 +132,8 @@ def discover_table_files(paths: List[Path]) -> List[Path]:
         elif p.is_dir():
             for child in sorted(p.iterdir()):
                 if child.is_file() and child.suffix.lower() in supported:
+                    if child.suffix.lower() == ".json" and not _is_json_table_array(child):
+                        continue
                     rp = child.resolve()
                     if rp not in seen:
                         seen.add(rp)
