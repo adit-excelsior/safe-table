@@ -1,0 +1,11 @@
+__pycache__/
+*.pyc
+*.egg-info/
+dist/
+build/
+.venv/
+.DS_Store
+masked/
+*.vault.json
+.safe-table-vault.json
+audit_report.html
