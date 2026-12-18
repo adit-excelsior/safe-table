@@ -11,6 +11,10 @@ from safe_table import (
     MaskingEngine,
     cli,
     load_table,
+    load_tables,
+    read_xlsx_sheets,
+    save_tables,
+    write_xlsx_sheets,
     render_html_report,
     render_markdown_report,
     scan_table,
@@ -274,6 +278,149 @@ class TestSafeTable(unittest.TestCase):
         code_cells = [c for c in nb.get("cells", []) if c.get("cell_type") == "code"]
         self.assertGreaterEqual(len(code_cells), 6)
         self.assertTrue(all(c.get("outputs") for c in code_cells))
+
+
+
+    def test_xlsx_read_multisheet_example_and_dates(self):
+        xlsx_path = self.examples_dir / "crm_export.xlsx"
+        tables = load_tables(xlsx_path)
+        self.assertEqual([t.sheet_name for t in tables], ["Customers", "Orders", "SupportTickets"])
+        self.assertEqual(len(tables[0].rows), 55)
+        self.assertEqual(len(tables[1].rows), 85)
+        self.assertEqual(len(tables[2].rows), 55)
+        self.assertEqual(tables[0].rows[0]["signup_date"], "2025-01-12")
+        self.assertEqual(tables[1].rows[0]["order_date"], "2025-01-20")
+        self.assertEqual(tables[0].rows[0]["customer_id"], "CUST-1001")
+
+    def test_xlsx_multisheet_mask_verify_and_unmask_cli(self):
+        xlsx_path = self.examples_dir / "crm_export.xlsx"
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            out_dir = tmp_path / "masked_xlsx"
+            vault_p = tmp_path / "xlsx_vault.json"
+            rep_p = tmp_path / "xlsx_audit.html"
+            restored_p = tmp_path / "restored.xlsx"
+
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = cli.main(
+                    [
+                        "mask",
+                        str(xlsx_path),
+                        "--keys", "customer_id",
+                        "--jitter-amounts", "0.05",
+                        "--shift-dates", "14",
+                        "--salt", "xlsx-e2e-salt",
+                        "--out", str(out_dir),
+                        "--vault", str(vault_p),
+                        "--report", str(rep_p),
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            self.assertIn("[PRESERVED]", buf.getvalue())
+            self.assertIn("PASS (0 leaks)", buf.getvalue())
+
+            masked_xlsx = out_dir / "crm_export.xlsx"
+            self.assertTrue(masked_xlsx.exists())
+            masked_tables = load_tables(masked_xlsx)
+            self.assertEqual([t.sheet_name for t in masked_tables], ["Customers", "Orders", "SupportTickets"])
+            self.assertEqual(len(masked_tables[0].rows), 55)
+            self.assertEqual(len(masked_tables[1].rows), 85)
+            self.assertEqual(len(masked_tables[2].rows), 55)
+
+            m_cust0 = masked_tables[0].rows[0]
+            m_ord0 = masked_tables[1].rows[0]
+            m_tkt0 = masked_tables[2].rows[0]
+            self.assertEqual(m_cust0["customer_id"], m_ord0["customer_id"])
+            self.assertEqual(m_cust0["customer_id"], m_tkt0["customer_id"])
+            self.assertIn(m_cust0["customer_id"], m_tkt0["agent_notes"])
+            self.assertIn(m_cust0["email"], m_tkt0["agent_notes"])
+            self.assertNotIn("Ananya Sharma", m_tkt0["agent_notes"])
+
+            delta = (
+                datetime.strptime(m_ord0["order_date"], "%Y-%m-%d")
+                - datetime.strptime(m_cust0["signup_date"], "%Y-%m-%d")
+            ).days
+            self.assertEqual(delta, 8)
+
+            vbuf = io.StringIO()
+            with redirect_stdout(vbuf):
+                vrc = cli.main(["verify", "--source", str(xlsx_path), "--masked", str(masked_xlsx)])
+            self.assertEqual(vrc, 0)
+            self.assertIn("PASS:", vbuf.getvalue())
+
+            ubuf = io.StringIO()
+            with redirect_stdout(ubuf):
+                urc = cli.main(
+                    [
+                        "unmask",
+                        str(masked_xlsx),
+                        "--vault", str(vault_p),
+                        "--out", str(restored_p),
+                    ]
+                )
+            self.assertEqual(urc, 0)
+            restored_tables = load_tables(restored_p)
+            self.assertEqual([t.sheet_name for t in restored_tables], ["Customers", "Orders", "SupportTickets"])
+            self.assertEqual(restored_tables[0].rows[0]["customer_id"], "CUST-1001")
+            self.assertEqual(restored_tables[0].rows[0]["full_name"], "Ananya Sharma")
+            self.assertEqual(restored_tables[1].rows[0]["customer_id"], "CUST-1001")
+            self.assertIn("Ananya Sharma", restored_tables[2].rows[0]["agent_notes"])
+
+    def test_xlsx_sheets_filter_and_mixed_csv_join(self):
+        xlsx_path = self.examples_dir / "crm_export.xlsx"
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            out_dir = tmp_path / "mixed_out"
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = cli.main(
+                    [
+                        "mask",
+                        str(xlsx_path),
+                        str(self.examples_dir / "orders.csv"),
+                        "--sheets", "Customers",
+                        "--keys", "customer_id",
+                        "--salt", "mixed-salt-99",
+                        "--out", str(out_dir),
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            m_xlsx_sheets = load_tables(out_dir / "crm_export.xlsx")
+            self.assertEqual([t.sheet_name for t in m_xlsx_sheets], ["Customers"])
+            m_csv_orders = load_table(out_dir / "orders.csv")
+            self.assertEqual(
+                m_xlsx_sheets[0].rows[0]["customer_id"],
+                m_csv_orders.rows[0]["customer_id"],
+            )
+
+    def test_xlsx_edge_cases_sparse_xml_chars_and_roundtrip(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            wb_path = tmp_path / "edge.xlsx"
+            sheets_in = [
+                (
+                    "Q1 & Q2 / Leads*",
+                    ["lead_id", "full_name", "notes", "score"],
+                    [
+                        {"lead_id": "00123", "full_name": "A & B <Corp>", "notes": "", "score": "98.5"},
+                        {"lead_id": "00456", "full_name": "Line\nBreak", "notes": "  spaced  ", "score": "-12"},
+                    ],
+                )
+            ]
+            write_xlsx_sheets(wb_path, sheets_in)
+            parsed = read_xlsx_sheets(wb_path)
+            self.assertEqual(len(parsed), 1)
+            s_name, cols, rows = parsed[0]
+            self.assertNotIn("/", s_name)
+            self.assertNotIn("*", s_name)
+            self.assertEqual(cols, ["lead_id", "full_name", "notes", "score"])
+            self.assertEqual(rows[0]["lead_id"], "00123")
+            self.assertEqual(rows[0]["full_name"], "A & B <Corp>")
+            self.assertEqual(rows[0]["notes"], "")
+            self.assertEqual(rows[0]["score"], "98.5")
+            self.assertEqual(rows[1]["notes"], "  spaced  ")
+            self.assertEqual(rows[1]["score"], "-12")
 
 
 if __name__ == "__main__":

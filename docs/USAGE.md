@@ -1,6 +1,6 @@
 # `safe-table` Detailed Usage Guide
 
-This guide walks through every command, flag, policy file option, and real-world analyst workflow in **`safe-table`**—from masking confidential exports for ChatGPT/Claude to verifying zero raw PII leaks for IT/InfoSec review.
+This guide walks through every command, flag, policy file option, and real-world analyst workflow in **`safe-table`** - from masking confidential exports for ChatGPT/Claude to verifying zero raw PII leaks for IT/InfoSec review.
 
 ---
 
@@ -25,7 +25,7 @@ This guide walks through every command, flag, policy file option, and real-world
 
 ## 1. Installation
 
-`safe-table` requires **Python 3.9+** and has **zero third-party dependencies**—everything runs 100% offline using the Python standard library.
+`safe-table` requires **Python 3.9+** and has **zero third-party dependencies** - everything runs 100% offline using the Python standard library.
 
 ```bash
 git clone https://github.com/adit-excelsior/safe-table.git
@@ -48,8 +48,8 @@ You can also run it directly without installing via `python -m safe_table ...` f
 When you pass multiple linked files (e.g., `customers.csv`, `orders.csv`, `support_tickets.csv`) into `safe-table mask`:
 
 1. **Detection (`scan`):** Inspects both column headers and cell values to classify direct PII (`email`, `phone`, `ip_address`, `ssn`, `credit_card`), entity PII (`person_name`, `company`, `address`), financial metrics (`amount`), ISO dates (`date`), and unstructured text containing embedded PII (`free_text`).
-2. **Pass 1 — Structured Masking:** Uses salted **HMAC-SHA256** across all files simultaneously so any shared join key (`customer_id`) maps to the exact same pseudonym everywhere. Every `JOIN`, `GROUP BY`, and `COUNT(DISTINCT)` remains 100% identical.
-3. **Pass 2 — Cross-Table Free-Text Scrubbing:** Scans free-text columns (like `agent_notes`) using the complete entity map built in Pass 1 plus PII regexes—replacing `"Ananya Sharma"`, her email, phone, IP, and `"CUST-1001"` with the **exact same pseudonyms** used in `customers.csv`.
+2. **Pass 1  -  Structured Masking:** Uses salted **HMAC-SHA256** across all files simultaneously so any shared join key (`customer_id`) maps to the exact same pseudonym everywhere. Every `JOIN`, `GROUP BY`, and `COUNT(DISTINCT)` remains 100% identical.
+3. **Pass 2  -  Cross-Table Free-Text Scrubbing:** Scans free-text columns (like `agent_notes`) using the complete entity map built in Pass 1 plus PII regexes - replacing `"Ananya Sharma"`, her email, phone, IP, and `"CUST-1001"` with the **exact same pseudonyms** used in `customers.csv`.
 4. **Verification & Vault:** Automatically verifies that zero raw pseudonymized values remain anywhere in the output tables, optionally saves a local `.vault.json` for `unmask`, and generates an HTML/Markdown/JSON audit report.
 
 ---
@@ -95,7 +95,7 @@ Expected output:
 PASS: 0 raw PII values leaked across 3 masked table(s) (275 values checked).
 ```
 
-Open `audit_report.html` in your browser to inspect join overlap counts, aggregate revenue drift, and per-column actions—or attach it to your IT/InfoSec approval ticket.
+Open `audit_report.html` in your browser to inspect join overlap counts, aggregate revenue drift, and per-column actions - or attach it to your IT/InfoSec approval ticket.
 
 ### Step 4: Upload ONLY `masked/` to ChatGPT, Claude, or Codex
 
@@ -117,7 +117,7 @@ Because `unmask` scans both exact cells and tokens embedded inside text summarie
 
 ## 4. Complete CLI Reference
 
-Supported input/output formats: **`.csv`**, **`.tsv`**, **`.json`** (array of objects), and **`.jsonl` / `.ndjson`**.
+Supported input/output formats: **`.csv`**, **`.tsv`**, **`.json`** (array of objects), **`.jsonl` / `.ndjson`**, and **multi-sheet Excel `.xlsx`** (zero external dependencies).
 
 ### `safe-table scan`
 
@@ -130,6 +130,7 @@ safe-table scan <files_or_dirs...> [options]
 | Flag | Default | Description |
 | :--- | :--- | :--- |
 | `--keys COL1,COL2` | auto-inferred | Explicitly mark join key columns to highlight in the scan report |
+| `--sheets TAB1,TAB2` | all sheets | Comma-separated worksheet names to scan inside `.xlsx` workbooks |
 | `--format text \| json` | `text` | Print human-readable table or machine-readable JSON |
 | `--fail-on-pii` | `false` | Exit with code `1` if any column requires pseudonymization or text scrubbing (useful for CI/CD gates) |
 
@@ -145,13 +146,14 @@ safe-table mask <files_or_dirs...> --out <dir> [options]
 
 | Flag | Default | Description |
 | :--- | :--- | :--- |
-| `--out DIR` *(required)* | — | Destination directory for masked output files (filenames and formats are preserved) |
+| `--out DIR` *(required)* |  -  | Destination directory for masked output files (filenames and formats are preserved) |
 | `--keys COL1,COL2` | auto-inferred | Comma-separated join key columns pseudonymized identically across every table |
+| `--sheets TAB1,TAB2` | all sheets | Comma-separated worksheet names to include from `.xlsx` workbooks |
 | `--no-auto-keys` | `false` | Disable automatic inference of shared join keys when `--keys` is omitted |
-| `--mask COL1,COL2` | — | Force-pseudonymize extra columns that were not auto-detected as PII |
-| `--keep COL1,COL2` | — | Explicitly keep columns untouched (overrides auto-detection) |
-| `--scrub COL1,COL2` | — | Force inline free-text PII scrubbing on additional text columns |
-| `--jitter COL:FRAC` | — | Apply bounded deterministic noise to specific numeric columns (e.g., `--jitter annual_revenue:0.05 --jitter amount_usd:0.08`). Can be repeated or comma-separated |
+| `--mask COL1,COL2` |  -  | Force-pseudonymize extra columns that were not auto-detected as PII |
+| `--keep COL1,COL2` |  -  | Explicitly keep columns untouched (overrides auto-detection) |
+| `--scrub COL1,COL2` |  -  | Force inline free-text PII scrubbing on additional text columns |
+| `--jitter COL:FRAC` |  -  | Apply bounded deterministic noise to specific numeric columns (e.g., `--jitter annual_revenue:0.05 --jitter amount_usd:0.08`). Can be repeated or comma-separated |
 | `--jitter-amounts FRAC` | `0.0` | Auto-jitter all detected financial/metric columns by `±FRAC` (e.g., `0.05` for `±5%`) |
 | `--shift-dates DAYS` | `0` | Deterministically shift ISO dates (`YYYY-MM-DD` / timestamps) by `±DAYS` using a consistent per-entity offset so inter-event intervals remain exact |
 | `--style realistic \| token` | `realistic` | `realistic` generates fictional names/companies/streets; `token` emits strict tokens (`PERSON_A1B2C3D4`, `ORG_...`, `ADDR_...`) |
@@ -185,11 +187,37 @@ safe-table unmask <masked_file> --vault <vault.json> --out <restored_file> [--co
 
 | Flag | Default | Description |
 | :--- | :--- | :--- |
-| `--vault FILE` *(required)* | — | Path to the local vault JSON written by `safe-table mask --vault` |
-| `--out FILE` *(required)* | — | Output file path for the restored table |
+| `--vault FILE` *(required)* |  -  | Path to the local vault JSON written by `safe-table mask --vault` |
+| `--out FILE` *(required)* |  -  | Output file path for the restored table |
 | `--columns COL1,COL2` | all columns | Restrict unmasking to a specific subset of columns |
+| `--sheets TAB1,TAB2` | all sheets | Restrict unmasking to specific worksheets in an `.xlsx` workbook |
 
 ---
+
+---
+
+## 4b. Multi-Sheet Excel (`.xlsx`) Workflows
+
+`safe-table` reads and writes multi-sheet `.xlsx` workbooks natively using Python's standard library (`zipfile` + `xml.etree.ElementTree`). You do not need Microsoft Excel, LibreOffice, `openpyxl`, or `pandas` installed.
+
+* **Every worksheet becomes a linked table:** Passing `examples/crm_export.xlsx` (`Customers`, `Orders`, and `SupportTickets` tabs) automatically maps `customer_id` identically across all three sheets, scrubs free-text references in `SupportTickets` using the same pseudonyms, and writes a clean multi-sheet `crm_export.xlsx` with styled headers, frozen top rows, filters, and auto-sized columns.
+* **Excel dates are preserved:** Both 1900 (Windows/standard) and 1904 (Mac) Excel serial dates decode to ISO `YYYY-MM-DD`, so `--shift-dates 14` keeps signup-to-order intervals exact across sheets.
+* **Mix Excel and CSV in one run:** Running `safe-table mask crm_export.xlsx extra_orders.csv --keys customer_id --out masked/` guarantees identical pseudonyms across both the workbook tabs and the CSV file.
+* **Filter specific tabs:** Use `--sheets Customers,Orders` on `scan`, `mask`, or `unmask` (or add `"sheets": ["Customers", "Orders"]` to `policy.json`).
+
+```bash
+# Scan all tabs in an Excel workbook
+safe-table scan examples/crm_export.xlsx
+
+# Anonymize all tabs while preserving joins and date deltas
+safe-table mask examples/crm_export.xlsx --keys customer_id --jitter-amounts 0.05 --shift-dates 14 --out masked_xlsx/ --vault .safe-table-vault.json --report audit_report.html
+
+# Verify zero raw PII leaked in any sheet
+safe-table verify --source examples/crm_export.xlsx --masked masked_xlsx/crm_export.xlsx
+
+# Unmask a multi-sheet Excel output locally
+safe-table unmask masked_xlsx/crm_export.xlsx --vault .safe-table-vault.json --out restored_crm_export.xlsx
+```
 
 ## 5. Reusable Team Policies (`--config policy.json`)
 
@@ -289,7 +317,7 @@ jobs:
 
 ## 9. Security & Vault Hygiene Checklist
 
-* **Never upload `.safe-table-vault.json`** to any LLM, email, Slack channel, or external vendor—it contains the exact reverse mapping back to real PII.
+* **Never upload `.safe-table-vault.json`** to any LLM, email, Slack channel, or external vendor - it contains the exact reverse mapping back to real PII.
 * **Keep vault files gitignored:** `safe-table`'s `.gitignore` blocks `*.vault.json`, `.safe-table-vault.json`, and `masked/` by default.
 * **Use fresh random salts for one-off shares:** Only pass `--salt` when you intentionally need two separate batches (e.g., January and February exports) to join cleanly against each other. Never commit your `--salt` value to Git.
 * **Always inspect `scan` output once per schema:** Automated header/regex detection catches standard PII reliably, but custom internal identifiers (like `rep_alias` or `internal_code`) should be added to `--mask` or `policy.json`.
@@ -305,7 +333,7 @@ jobs:
 `unmask` restores pseudonymized entities (IDs, names, emails, companies, phones, IPs). Numeric jitter (`--jitter`) and date shifts (`--shift-dates`) are intentionally one-way privacy perturbations.
 
 **Q: Can I mask two batches on different days and still join them together?**  
-Yes—pass the same secret `--salt` (for example via an environment variable: `--salt "$SAFE_TABLE_SALT"`) on both runs. Identical input keys will produce identical pseudonyms across both runs.
+Yes - pass the same secret `--salt` (for example via an environment variable: `--salt "$SAFE_TABLE_SALT"`) on both runs. Identical input keys will produce identical pseudonyms across both runs.
 
 **Q: Does `safe-table` make any network requests or send data to an API?**  
 Never. It uses only Python's standard library (`csv`, `json`, `hmac`, `hashlib`, `re`, `datetime`) and works completely air-gapped.

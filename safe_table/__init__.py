@@ -1,14 +1,15 @@
 """
 safe-table: Zero-dependency, join-preserving dataset anonymizer for data analysts
-and LLM workflows.
+and LLM workflows (CSV, TSV, JSON, JSONL, and multi-sheet XLSX).
 """
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 from .detector import ColumnFinding, TableScan, detect_pii_in_text, scan_table
 from .engine import MaskConfig, MaskingEngine, MaskResult, unmask_rows, verify_no_leaks
-from .io_utils import load_table, save_table
+from .io_utils import TableData, load_table, load_tables, save_table, save_tables
 from .report import render_html_report, render_markdown_report
+from .xlsx_io import read_xlsx_sheets, write_xlsx_sheets
 
 __all__ = [
     "__version__",
@@ -21,8 +22,13 @@ __all__ = [
     "MaskResult",
     "unmask_rows",
     "verify_no_leaks",
+    "TableData",
     "load_table",
+    "load_tables",
     "save_table",
+    "save_tables",
+    "read_xlsx_sheets",
+    "write_xlsx_sheets",
     "render_html_report",
     "render_markdown_report",
 ]

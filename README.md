@@ -2,22 +2,22 @@
 
 [![CI](https://github.com/adit-excelsior/safe-table/actions/workflows/ci.yml/badge.svg)](https://github.com/adit-excelsior/safe-table/actions/workflows/ci.yml)
 
-A **100% offline, zero-dependency Python CLI & library** that anonymizes relational datasets (`CSV`, `TSV`, `JSON`, `JSONL`) for LLMs, vendors, and BI demos **without breaking your SQL joins, group-bys, or date intervals**.
+A **100% offline, zero-dependency Python CLI & library** that anonymizes relational datasets (`CSV`, `TSV`, `JSON`, `JSONL`, and **multi-sheet Excel `.xlsx`**) for LLMs, vendors, and BI demos **without breaking your SQL joins, group-bys, or date intervals**.
 
 <p align="center">
   <img src="docs/demo.gif" alt="safe-table CLI demo: scan, join-preserving mask, verify, and unmask" width="840" />
 </p>
 
-> **Documentation & Interactive Examples:** Read the **[Detailed Usage Guide (`docs/USAGE.md`)](docs/USAGE.md)** (every CLI flag, ChatGPT/Claude playbook & vault checklist), explore the pre-executed **[Jupyter Walkthrough (`examples/walkthrough.ipynb`)](examples/walkthrough.ipynb)** on 195 sample rows (`55` customers, `85` orders, `55` support tickets), or copy the reusable **[Team Policy (`examples/policy.json`)](examples/policy.json)**.
+> **Documentation & Interactive Examples:** Read the **[Detailed Usage Guide (`docs/USAGE.md`)](docs/USAGE.md)** (every CLI flag, ChatGPT/Claude playbook & vault checklist), explore the pre-executed **[Jupyter Walkthrough (`examples/walkthrough.ipynb`)](examples/walkthrough.ipynb)** on 195 sample rows (`55` customers, `85` orders, `55` support tickets, also bundled as multi-sheet **`examples/crm_export.xlsx`**), or copy the reusable **[Team Policy (`examples/policy.json`)](examples/policy.json)**.
 
 ## Why safe-table?
 
-Data analysts constantly want to explore real CSV exports in ChatGPT, Claude, Codex, or share sample extracts with contractors—but naive find-and-replace destroys foreign keys (`orders.csv` no longer joins to `customers.csv`), misses embedded emails inside free-text `notes` columns, and makes it impossible to map AI findings back to real accounts.
+Data analysts constantly want to explore real CSV exports in ChatGPT, Claude, Codex, or share sample extracts with contractors - but naive find-and-replace destroys foreign keys (`orders.csv` no longer joins to `customers.csv`), misses embedded emails inside free-text `notes` columns, and makes it impossible to map AI findings back to real accounts.
 
 `safe-table` solves all four problems in one offline command:
 
 1. **Join-Preserving Pseudonymization:** Uses salted HMAC-SHA256 across *all* input files simultaneously so `CUST-1001` maps to the exact same pseudonym in `customers.csv`, `orders.csv`, and `support_tickets.csv`. Every `JOIN`, `GROUP BY`, and `COUNT(DISTINCT)` stays 100% identical.
-2. **Inline Free-Text Scrubbing:** Automatically detects and replaces raw customer names, emails, phones, IPs, and IDs embedded inside unstructured `notes` or `comments` columns—using the exact same cross-table pseudonyms.
+2. **Inline Free-Text Scrubbing:** Automatically detects and replaces raw customer names, emails, phones, IPs, and IDs embedded inside unstructured `notes` or `comments` columns - using the exact same cross-table pseudonyms.
 3. **Distribution-Safe Numeric Jitter & Interval-Preserving Date Shifts:** Perturb sensitive financial columns (`--jitter annual_revenue:0.05` or `--jitter-amounts 0.05`) and shift dates per entity (`--shift-dates 14`) so time-to-purchase intervals remain intact.
 4. **Reversible Local Vault (`unmask`) & Leak-Proof Audit Report:** Generates a gitignored local `.vault.json` to map AI output tables right back to real IDs, plus a self-contained **HTML/Markdown/JSON audit report** proving **0 raw PII leaks** and **100% join-key preservation**.
 
@@ -39,7 +39,11 @@ python -m safe_table mask examples/customers.csv examples/orders.csv examples/su
 python -m safe_table verify --source examples/ --masked masked/
 
 # 4. After analyzing masked/ in your LLM or notebook, map results back locally
-python -m safe_table unmask masked/customers.csv   --vault .safe-table-vault.json   --out restored_customers.csv
+python -m safe_table unmask masked/customers.csv --vault .safe-table-vault.json --out restored_customers.csv
+
+# Multi-sheet Excel (.xlsx) works offline with zero extra packages:
+python -m safe_table mask examples/crm_export.xlsx --keys customer_id --jitter-amounts 0.05 --shift-dates 14 --out masked_xlsx/ --vault .safe-table-vault.json --report audit_report.html
+python -m safe_table unmask masked_xlsx/crm_export.xlsx --vault .safe-table-vault.json --out restored_crm_export.xlsx
 ```
 
 Or install locally as a CLI (`safe-table`):
@@ -63,7 +67,7 @@ safe-table scan examples/
 
 ## Visual Audit Report (`--report audit_report.html`)
 
-Every `mask` run can output a self-contained HTML audit report to attach to InfoSec/IT tickets—proving **0 raw PII leaks**, **100% cross-table join preservation**, and exact numeric sum drift:
+Every `mask` run can output a self-contained HTML audit report to attach to InfoSec/IT tickets - proving **0 raw PII leaks**, **100% cross-table join preservation**, and exact numeric sum drift:
 
 <p align="center">
   <img src="docs/audit-report-preview.png" alt="safe-table HTML audit report preview" width="840" />
@@ -76,7 +80,8 @@ Every `mask` run can output a self-contained HTML audit report to attach to Info
 | Feature | CLI Flag / Command | Details |
 | :--- | :--- | :--- |
 | **Dry-run PII & Join Discovery** | `safe-table scan <files>` | Auto-detects emails, phones, IPv4, SSNs, Luhn payment cards, names, companies, addresses, financial metrics, and free-text PII |
-| **Multi-Table Join Integrity** | `--keys customer_id,account_id` | Deterministic salted HMAC mapping across all files (or auto-inferred across 2+ files) |
+| **Multi-Table Join Integrity** | `--keys customer_id,account_id` | Deterministic salted HMAC mapping across all files and Excel tabs (or auto-inferred) |
+| **Zero-Dependency Excel (`.xlsx`)** | `safe-table mask book.xlsx --sheets Tab1,Tab2` | Native OOXML multi-sheet read/write (no `openpyxl`/`pandas` needed); preserves joins across tabs & Excel dates |
 | **Realistic or Token Style** | `--style realistic \| token` | Outputs realistic synthetic names/companies or strict tokens (`PERSON_A1B2C3D4`, `ORG_...`) |
 | **Numeric Jitter** | `--jitter col:0.05` / `--jitter-amounts 0.05` | Deterministic bounded noise preserving currency symbols, decimal precision, and aggregate trends |
 | **Interval-Safe Date Shift** | `--shift-dates 14` | Shifts each entity's dates by the same deterministic offset so signup-to-order deltas never change |
