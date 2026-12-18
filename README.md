@@ -1,14 +1,15 @@
 # safe-table
 
 [![CI](https://github.com/adit-excelsior/safe-table/actions/workflows/ci.yml/badge.svg)](https://github.com/adit-excelsior/safe-table/actions/workflows/ci.yml)
+[![PyPI version](https://img.shields.io/pypi/v/safe-table.svg)](https://pypi.org/project/safe-table/)
 
 A **100% offline, zero-dependency Python CLI & library** that anonymizes relational datasets (`CSV`, `TSV`, `JSON`, `JSONL`, and **multi-sheet Excel `.xlsx`**) for LLMs, vendors, and BI demos **without breaking your SQL joins, group-bys, or date intervals**.
 
 <p align="center">
-  <img src="docs/demo.gif" alt="safe-table CLI demo: scan, join-preserving mask, verify, and unmask" width="840" />
+  <img src="https://raw.githubusercontent.com/adit-excelsior/safe-table/main/docs/demo.gif" alt="safe-table CLI demo: scan, join-preserving mask, verify, and unmask" width="840" />
 </p>
 
-> **Documentation & Interactive Examples:** Read the **[Detailed Usage Guide (`docs/USAGE.md`)](docs/USAGE.md)** (every CLI flag, ChatGPT/Claude playbook & vault checklist), explore the pre-executed **[Jupyter Walkthrough (`examples/walkthrough.ipynb`)](examples/walkthrough.ipynb)** on 195 sample rows (`55` customers, `85` orders, `55` support tickets, also bundled as multi-sheet **`examples/crm_export.xlsx`**), or copy the reusable **[Team Policy (`examples/policy.json`)](examples/policy.json)**.
+> **Documentation & Interactive Examples:** Read the **[Detailed Usage Guide (`docs/USAGE.md`)](https://github.com/adit-excelsior/safe-table/blob/main/docs/USAGE.md)** (every CLI flag, ChatGPT/Claude playbook & vault checklist), explore the pre-executed **[Jupyter Walkthrough (`examples/walkthrough.ipynb`)](https://github.com/adit-excelsior/safe-table/blob/main/examples/walkthrough.ipynb)** on 195 sample rows (`55` customers, `85` orders, `55` support tickets, also bundled as multi-sheet **`examples/crm_export.xlsx`**), or copy the reusable **[Team Policy (`examples/policy.json`)](https://github.com/adit-excelsior/safe-table/blob/main/examples/policy.json)**.
 
 ## Why safe-table?
 
@@ -26,6 +27,7 @@ Data analysts constantly want to explore real CSV exports in ChatGPT, Claude, Co
 ## Quick Start
 
 ```bash
+pip install safe-table
 git clone https://github.com/adit-excelsior/safe-table.git
 cd safe-table
 
@@ -70,7 +72,7 @@ safe-table scan examples/
 Every `mask` run can output a self-contained HTML audit report to attach to InfoSec/IT tickets - proving **0 raw PII leaks**, **100% cross-table join preservation**, and exact numeric sum drift:
 
 <p align="center">
-  <img src="docs/audit-report-preview.png" alt="safe-table HTML audit report preview" width="840" />
+  <img src="https://raw.githubusercontent.com/adit-excelsior/safe-table/main/docs/audit-report-preview.png" alt="safe-table HTML audit report preview" width="840" />
 </p>
 
 ---
@@ -125,7 +127,7 @@ python -m unittest discover -s tests -v
 
 ## Contributing
 
-See [CONTRIBUTING.md](CONTRIBUTING.md). New detectors, file formats, and masking strategies are welcome.
+See [CONTRIBUTING.md](https://github.com/adit-excelsior/safe-table/blob/main/CONTRIBUTING.md). New detectors, file formats, and masking strategies are welcome.
 
 ## License
 
