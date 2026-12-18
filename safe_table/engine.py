@@ -487,6 +487,8 @@ class MaskingEngine:
                     fmt=table.fmt,
                     columns=list(table.columns),
                     rows=new_rows,
+                    sheet_name=table.sheet_name,
+                    workbook_name=table.workbook_name,
                 )
             )
 
@@ -667,6 +669,8 @@ def unmask_rows(
             fmt=table.fmt,
             columns=list(table.columns),
             rows=new_rows,
+            sheet_name=table.sheet_name,
+            workbook_name=table.workbook_name,
         ),
         replacements_made,
     )

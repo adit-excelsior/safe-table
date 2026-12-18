@@ -9,8 +9,15 @@ from typing import Dict, List, Optional
 from . import __version__
 from .detector import scan_table
 from .engine import MaskConfig, MaskingEngine, unmask_rows, verify_no_leaks
-from .io_utils import discover_table_files, infer_shared_keys, load_table, save_table
+from .io_utils import (
+    discover_table_files,
+    infer_shared_keys,
+    load_tables,
+    save_table,
+    save_tables,
+)
 from .report import render_html_report, render_json_report, render_markdown_report
+from .xlsx_io import write_xlsx_sheets
 
 
 def _parse_csv_arg(val: str) -> List[str]:
@@ -34,13 +41,21 @@ def _parse_jitter_args(items: List[str]) -> Dict[str, float]:
     return out
 
 
+def _load_all_tables(paths: List[Path], sheets: Optional[List[str]] = None):
+    tables = []
+    for p in paths:
+        tables.extend(load_tables(p, sheets=sheets))
+    return tables
+
+
 def _cmd_scan(args: argparse.Namespace) -> int:
     paths = discover_table_files([Path(p) for p in args.files])
     if not paths:
-        print("Error: no supported table files found (.csv, .tsv, .json, .jsonl).", file=sys.stderr)
+        print("Error: no supported table files found (.csv, .tsv, .json, .jsonl, .xlsx).", file=sys.stderr)
         return 2
 
-    tables = [load_table(p) for p in paths]
+    selected_sheets = _parse_csv_arg(args.sheets) if args.sheets else None
+    tables = _load_all_tables(paths, sheets=selected_sheets)
     explicit_keys = _parse_csv_arg(args.keys) if args.keys else []
     shared_keys = infer_shared_keys(tables)
     effective_keys = sorted(set(explicit_keys) | set(shared_keys))
@@ -83,15 +98,15 @@ def _cmd_scan(args: argparse.Namespace) -> int:
 def _cmd_mask(args: argparse.Namespace) -> int:
     paths = discover_table_files([Path(p) for p in args.files])
     if not paths:
-        print("Error: no supported table files found (.csv, .tsv, .json, .jsonl).", file=sys.stderr)
+        print("Error: no supported table files found (.csv, .tsv, .json, .jsonl, .xlsx).", file=sys.stderr)
         return 2
 
-    tables = [load_table(p) for p in paths]
-
-    # Load optional policy JSON config
     cfg_data: Dict[str, object] = {}
     if args.config:
         cfg_data = json.loads(Path(args.config).read_text(encoding="utf-8"))
+
+    selected_sheets = _parse_csv_arg(args.sheets) if args.sheets else (list(cfg_data.get("sheets", [])) or None)
+    tables = _load_all_tables(paths, sheets=selected_sheets)
 
     keys = _parse_csv_arg(args.keys) if args.keys else list(cfg_data.get("keys", []))
     if not keys and not args.no_auto_keys:
@@ -121,9 +136,7 @@ def _cmd_mask(args: argparse.Namespace) -> int:
     result = engine.process_tables(tables)
 
     out_dir = Path(args.out)
-    out_dir.mkdir(parents=True, exist_ok=True)
-    for m_table in result.masked_tables:
-        save_table(m_table, out_dir / m_table.name)
+    written_files = save_tables(result.masked_tables, out_dir)
 
     if args.vault:
         vault_path = Path(args.vault)
@@ -141,8 +154,7 @@ def _cmd_mask(args: argparse.Namespace) -> int:
         else:
             rep_path.write_text(render_markdown_report(result), encoding="utf-8")
 
-    # Print concise terminal summary
-    print(f"Masked {len(result.masked_tables)} table(s) -> {out_dir}")
+    print(f"Masked {len(result.masked_tables)} table/sheet(s) into {len(written_files)} file(s) -> {out_dir}")
     if result.join_checks:
         for jc in result.join_checks:
             st = "PRESERVED" if jc.preserved else "MISMATCH"
@@ -170,12 +182,31 @@ def _cmd_mask(args: argparse.Namespace) -> int:
 def _cmd_unmask(args: argparse.Namespace) -> int:
     vault = json.loads(Path(args.vault).read_text(encoding="utf-8"))
     src_path = Path(args.file)
-    table = load_table(src_path)
+    selected_sheets = _parse_csv_arg(args.sheets) if args.sheets else None
+    tables = load_tables(src_path, sheets=selected_sheets)
     cols = _parse_csv_arg(args.columns) if args.columns else None
-    unmasked, count = unmask_rows(table, vault, columns=cols)
     dest = Path(args.out)
-    save_table(unmasked, dest)
-    print(f"Unmasked {count} token replacement(s) in '{src_path.name}' -> {dest}")
+
+    total_replacements = 0
+    restored_tables = []
+    for tbl in tables:
+        unmasked, count = unmask_rows(tbl, vault, columns=cols)
+        restored_tables.append(unmasked)
+        total_replacements += count
+
+    if dest.suffix.lower() == ".xlsx" or (len(restored_tables) > 1 and restored_tables[0].fmt == "xlsx"):
+        sheet_payload = [
+            (t.sheet_name or f"Sheet{idx}", t.columns, t.rows)
+            for idx, t in enumerate(restored_tables, start=1)
+        ]
+        write_xlsx_sheets(dest, sheet_payload)
+        print(
+            f"Unmasked {total_replacements} token replacement(s) across {len(restored_tables)} sheet(s) "
+            f"in '{src_path.name}' -> {dest}"
+        )
+    else:
+        save_table(restored_tables[0], dest)
+        print(f"Unmasked {total_replacements} token replacement(s) in '{src_path.name}' -> {dest}")
     return 0
 
 
@@ -185,11 +216,11 @@ def _cmd_verify(args: argparse.Namespace) -> int:
     if not src_paths or not msk_paths:
         print("Error: both --source and --masked must point to valid file(s) or directories.", file=sys.stderr)
         return 2
-    src_tables = [load_table(p) for p in src_paths]
-    msk_tables = [load_table(p) for p in msk_paths]
+    src_tables = _load_all_tables(src_paths)
+    msk_tables = _load_all_tables(msk_paths)
     res = verify_no_leaks(src_tables, msk_tables)
     if res.passed:
-        print(f"PASS: 0 raw PII values leaked across {len(msk_tables)} masked table(s) ({res.checked_values} values checked).")
+        print(f"PASS: 0 raw PII values leaked across {len(msk_tables)} masked table/sheet(s) ({res.checked_values} values checked).")
         return 0
     print(f"FAIL: Detected {len(res.leaks_found)} potential raw PII leak(s):", file=sys.stderr)
     for leak in res.leaks_found:
@@ -205,19 +236,19 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     sub = parser.add_subparsers(dest="command", required=True)
 
-    # scan
-    p_scan = sub.add_parser("scan", help="Scan CSV/TSV/JSON/JSONL files for PII and suggest join keys")
+    p_scan = sub.add_parser("scan", help="Scan CSV/TSV/JSON/JSONL/XLSX files for PII and suggest join keys")
     p_scan.add_argument("files", nargs="+", help="Files or directories to scan")
     p_scan.add_argument("--keys", default="", help="Comma-separated join key columns")
+    p_scan.add_argument("--sheets", default="", help="Comma-separated worksheet names to include for .xlsx files")
     p_scan.add_argument("--format", choices=["text", "json"], default="text", help="Output format")
     p_scan.add_argument("--fail-on-pii", action="store_true", help="Exit with code 1 if PII is detected (for CI gates)")
     p_scan.set_defaults(func=_cmd_scan)
 
-    # mask
-    p_mask = sub.add_parser("mask", help="Anonymize one or more related tables while preserving joins")
+    p_mask = sub.add_parser("mask", help="Anonymize one or more related tables/workbooks while preserving joins")
     p_mask.add_argument("files", nargs="+", help="Files or directories to mask")
-    p_mask.add_argument("--out", required=True, help="Output directory for masked tables")
-    p_mask.add_argument("--keys", default="", help="Comma-separated join keys to pseudonymize consistently across tables")
+    p_mask.add_argument("--out", required=True, help="Output directory for masked tables/workbooks")
+    p_mask.add_argument("--keys", default="", help="Comma-separated join keys to pseudonymize consistently across tables/sheets")
+    p_mask.add_argument("--sheets", default="", help="Comma-separated worksheet names to include for .xlsx files")
     p_mask.add_argument("--no-auto-keys", action="store_true", help="Disable automatic inference of shared join keys")
     p_mask.add_argument("--mask", default="", help="Extra comma-separated columns to force-pseudonymize")
     p_mask.add_argument("--keep", default="", help="Comma-separated columns to keep untouched")
@@ -233,15 +264,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_mask.add_argument("--config", default=None, help="Optional JSON policy file")
     p_mask.set_defaults(func=_cmd_mask)
 
-    # unmask
-    p_unmask = sub.add_parser("unmask", help="Reverse-map pseudonyms in an AI/vendor output table using a local vault")
-    p_unmask.add_argument("file", help="Masked CSV/TSV/JSON/JSONL file to restore")
+    p_unmask = sub.add_parser("unmask", help="Reverse-map pseudonyms in an AI/vendor output table or workbook using a local vault")
+    p_unmask.add_argument("file", help="Masked CSV/TSV/JSON/JSONL/XLSX file to restore")
     p_unmask.add_argument("--vault", required=True, help="Path to local vault JSON created by 'mask --vault'")
     p_unmask.add_argument("--out", required=True, help="Output file path")
     p_unmask.add_argument("--columns", default="", help="Optional comma-separated subset of columns to unmask")
+    p_unmask.add_argument("--sheets", default="", help="Optional comma-separated worksheet names for .xlsx files")
     p_unmask.set_defaults(func=_cmd_unmask)
 
-    # verify
     p_verify = sub.add_parser("verify", help="Verify masked output files contain zero raw PII from source files")
     p_verify.add_argument("--source", required=True, help="Source file or directory")
     p_verify.add_argument("--masked", required=True, help="Masked file or directory")
