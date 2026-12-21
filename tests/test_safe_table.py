@@ -5,6 +5,7 @@ import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime
+from decimal import Decimal, ROUND_HALF_EVEN
 from pathlib import Path
 
 import safe_table
@@ -21,6 +22,9 @@ from safe_table import (
     render_markdown_report,
     scan_table,
     unmask_rows,
+    DEFAULT_ROUNDING,
+    format_numeric,
+    parse_numeric,
     verify_no_leaks,
 )
 from safe_table.io_utils import TableData, save_table
@@ -708,14 +712,608 @@ class TestSafeTable(unittest.TestCase):
 
     def test_version_and_readme_pypi_urls_clean(self):
         repo_root = self.examples_dir.parent
-        self.assertEqual(safe_table.__version__, "0.2.1")
+        self.assertEqual(safe_table.__version__, "0.2.2")
         pyproj = (repo_root / "pyproject.toml").read_text(encoding="utf-8")
-        self.assertIn('version = "0.2.1"', pyproj)
+        self.assertIn('version = "0.2.2"', pyproj)
+        changelog = (repo_root / "CHANGELOG.md").read_text(encoding="utf-8")
+        self.assertIn("## [0.2.2]", changelog)
         readme = (repo_root / "README.md").read_text(encoding="utf-8")
         self.assertIn("## Known Limitations and Security Considerations", readme)
         self.assertNotIn('src="docs/', readme)
         self.assertNotIn("(docs/", readme)
         self.assertNotIn("(examples/", readme)
+
+
+
+    # ------------------------------------------------------------------
+    # v0.2.2 Numeric Parsing, Decimal Precision & Locale Regression Tests
+    # ------------------------------------------------------------------
+    def test_022_backward_compat_api_positional_config_and_021_fixtures(self):
+        cfg_pos = MaskConfig(
+            "fixture-021-salt",
+            ["customer_id"],
+            [],
+            [],
+            [],
+            {"annual_revenue": 0.05, "amount_usd": 0.05},
+            0.0,
+            0,
+            "realistic",
+            False,
+        )
+        self.assertEqual(cfg_pos.number_format, "dot")
+
+        eng = MaskingEngine(cfg_pos)
+        j_str, j_pair = eng.jitter_value("orders.csv", 0, "amount_usd", "18000.00", 0.05)
+        self.assertIsInstance(j_str, str)
+        self.assertIsNotNone(j_pair)
+        self.assertIsInstance(j_pair[0], float)
+        self.assertIsInstance(j_pair[1], float)
+
+        res = eng.process_tables([self.customers, self.orders])
+        self.assertEqual(
+            [r["annual_revenue"] for r in res.masked_tables[0].rows[:5]],
+            ["141610.14", "78762.20", "202345.03", "37904.45", "123333.62"],
+        )
+        self.assertEqual(
+            [r["amount_usd"] for r in res.masked_tables[1].rows[:5]],
+            ["18284.45", "4120.65", "7219.52", "30856.33", "3583.80"],
+        )
+
+        rep_data = json.loads(render_json_report(res))
+        self.assertEqual(len(rep_data["jitter_summary"]), 2)
+        for js in rep_data["jitter_summary"]:
+            for key in ("table", "column", "count", "source_sum", "masked_sum", "sum_delta_pct", "max_row_delta_pct"):
+                self.assertIn(key, js)
+            self.assertEqual(js["skipped_unparsed"], 0)
+            self.assertEqual(js["warnings"], [])
+            self.assertFalse(js["sum_overflow"])
+            self.assertIsNone(js["source_sum_decimal"])
+            self.assertIsNone(js["masked_sum_decimal"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "out"
+            with redirect_stdout(io.StringIO()):
+                rc = cli.main(
+                    [
+                        "mask",
+                        str(self.examples_dir / "customers.csv"),
+                        str(self.examples_dir / "orders.csv"),
+                        "--keys", "customer_id",
+                        "--jitter", "annual_revenue:0.05,amount_usd:0.05",
+                        "--salt", "fixture-021-salt",
+                        "--out", str(out_dir),
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            t_ord = load_table(out_dir / "orders.csv")
+            self.assertEqual(
+                [r["amount_usd"] for r in t_ord.rows[:5]],
+                ["18284.45", "4120.65", "7219.52", "30856.33", "3583.80"],
+            )
+
+    def test_022_decimal_precision_and_round_half_even(self):
+        self.assertEqual(DEFAULT_ROUNDING, ROUND_HALF_EVEN)
+
+        p_int, err = parse_numeric("10", number_format="dot")
+        self.assertIsNone(err)
+        self.assertIsInstance(p_int.value, Decimal)
+        self.assertEqual(format_numeric(Decimal("2.5"), p_int), "2")
+        self.assertEqual(format_numeric(Decimal("3.5"), p_int), "4")
+
+        p_dec2, _ = parse_numeric("$10.00", number_format="dot")
+        self.assertEqual(format_numeric(Decimal("1.005"), p_dec2), "$1.00")
+        self.assertEqual(format_numeric(Decimal("1.015"), p_dec2), "$1.02")
+        self.assertEqual(format_numeric(Decimal("0.10") + Decimal("0.20"), p_dec2), "$0.30")
+
+        p_hi, err = parse_numeric("12.1234567890123456", number_format="dot")
+        self.assertIsNone(err)
+        self.assertEqual(p_hi.value, Decimal("12.1234567890123456"))
+        self.assertEqual(p_hi.decimals, 16)
+
+        p_big, err = parse_numeric("12345678901234567890.12", number_format="dot")
+        self.assertIsNone(err)
+        self.assertEqual(p_big.value, Decimal("12345678901234567890.12"))
+        self.assertEqual(format_numeric(p_big.value, p_big), "12345678901234567890.12")
+
+        eng = MaskingEngine(MaskConfig(salt="dec-check", jitter={"amt": 0.05}))
+        out_str, pair = eng.jitter_value_decimal("t.csv", 0, "amt", "12.1234567890123456", 0.05)
+        self.assertIsNotNone(pair)
+        self.assertIsInstance(pair[0], Decimal)
+        self.assertIsInstance(pair[1], Decimal)
+        self.assertEqual(len(out_str.split(".")[1]), 16)
+
+    def test_022_signed_parenthesised_and_european_currency_formats(self):
+        dot_samples = [
+            ("-$500.00", lambda s: s.startswith("-$") and len(s.split(".")[1]) == 2),
+            ("$-500.00", lambda s: s.startswith("$-") and len(s.split(".")[1]) == 2),
+            ("+$1,250.50", lambda s: s.startswith("+$") and "," in s and len(s.split(".")[1]) == 2),
+            ("$+1,250.50", lambda s: s.startswith("$+") and "," in s and len(s.split(".")[1]) == 2),
+            ("($120.00)", lambda s: s.startswith("($") and s.endswith(")") and len(s.split(".")[1]) == 3),
+            ("$(120.00)", lambda s: s.startswith("$(") and s.endswith(")")),
+            ("(1,240.50)", lambda s: s.startswith("(") and s.endswith(")") and "," in s),
+            ("(250.00)", lambda s: s.startswith("(") and s.endswith(")")),
+            ("-£99.95", lambda s: s.startswith("-£")),
+            ("-$ 400.00", lambda s: s.startswith("-$ ")),
+            ("500.00 €", lambda s: s.endswith(" €")),
+            ("(500.00 €)", lambda s: s.startswith("(") and s.endswith(" €)")),
+        ]
+        tbl_dot = TableData(
+            "fin_dot.csv", Path("fin_dot.csv"), "csv", ["id", "amount"],
+            [{"id": f"R{i}", "amount": v} for i, (v, _) in enumerate(dot_samples)],
+        )
+        res_dot = MaskingEngine(MaskConfig(salt="dot-fin", jitter={"amount": 0.05}, number_format="dot")).process_tables([tbl_dot])
+        self.assertEqual(res_dot.jitter_summaries[0].count, len(dot_samples))
+        self.assertEqual(res_dot.jitter_summaries[0].skipped_unparsed, 0)
+        for i, (orig_v, pred) in enumerate(dot_samples):
+            masked_v = res_dot.masked_tables[0].rows[i]["amount"]
+            self.assertTrue(pred(masked_v), msg=f"Format broken for {orig_v!r} -> {masked_v!r}")
+            p_orig, _ = parse_numeric(orig_v, number_format="dot")
+            p_msk, err = parse_numeric(masked_v, number_format="dot")
+            self.assertIsNone(err)
+            delta_pct = abs(p_msk.value - p_orig.value) / abs(p_orig.value) * Decimal("100")
+            self.assertLessEqual(delta_pct, Decimal("5.05"))
+            self.assertEqual(p_orig.value < 0, p_msk.value < 0)
+
+        eu_samples = [
+            ("99,50", lambda s: "," in s and "." not in s and len(s.split(",")[1]) == 2),
+            ("€99,50", lambda s: s.startswith("€") and "," in s),
+            ("99,50 €", lambda s: s.endswith(" €") and "," in s),
+            ("-€1.234,56", lambda s: s.startswith("-€") and "." in s and "," in s),
+            ("(€1.234,56)", lambda s: s.startswith("(€") and s.endswith(")") and "." in s and "," in s),
+            ("1.234.567,89", lambda s: s.count(".") == 2 and "," in s),
+            ("1.234", lambda s: "." in s and "," not in s),
+            ("1,234", lambda s: "," in s and len(s.split(",")[1]) == 3),
+        ]
+        tbl_eu = TableData(
+            "fin_eu.csv", Path("fin_eu.csv"), "csv", ["id", "revenue"],
+            [{"id": f"E{i}", "revenue": v} for i, (v, _) in enumerate(eu_samples)],
+        )
+        res_eu = MaskingEngine(MaskConfig(salt="eu-fin", jitter={"revenue": 0.05}, number_format="comma")).process_tables([tbl_eu])
+        self.assertEqual(res_eu.jitter_summaries[0].count, len(eu_samples))
+        self.assertEqual(res_eu.jitter_summaries[0].skipped_unparsed, 0)
+        for i, (orig_v, pred) in enumerate(eu_samples):
+            masked_v = res_eu.masked_tables[0].rows[i]["revenue"]
+            self.assertTrue(pred(masked_v), msg=f"EU format broken for {orig_v!r} -> {masked_v!r}")
+            p_orig, _ = parse_numeric(orig_v, number_format="comma")
+            p_msk, err = parse_numeric(masked_v, number_format="comma")
+            self.assertIsNone(err)
+            delta_pct = abs(p_msk.value - p_orig.value) / abs(p_orig.value) * Decimal("100")
+            self.assertLessEqual(delta_pct, Decimal("5.05"))
+
+    def test_022_indian_322_grouping_cli_and_audit_reports(self):
+        for raw, expected_dec in [
+            ("₹1,23,456.78", Decimal("123456.78")),
+            ("₹12,34,567.89", Decimal("1234567.89")),
+            ("₹1,23,45,678.90", Decimal("12345678.90")),
+            ("-₹1,23,456.78", Decimal("-123456.78")),
+            ("(₹1,23,456.78)", Decimal("-123456.78")),
+            ("1,23,45,67,89,01,234", Decimal("12345678901234")),
+        ]:
+            parsed, err = parse_numeric(raw, number_format="indian")
+            self.assertIsNone(err, msg=f"Failed to parse {raw!r}: {err}")
+            self.assertEqual(parsed.value, expected_dec)
+            self.assertEqual(parsed.grouping, "indian")
+            self.assertEqual(format_numeric(parsed.value, parsed), raw)
+
+        p_99k, _ = parse_numeric("₹99,500.00", number_format="indian")
+        self.assertEqual(format_numeric(Decimal("102485.00"), p_99k), "₹1,02,485.00")
+        p_1lakh, _ = parse_numeric("₹1,01,000.00", number_format="indian")
+        self.assertEqual(format_numeric(Decimal("98500.00"), p_1lakh), "₹98,500.00")
+
+        tbl_in = TableData(
+            "inr.csv", Path("inr.csv"), "csv", ["id", "revenue"],
+            [
+                {"id": "1", "revenue": "₹1,23,456.78"},
+                {"id": "2", "revenue": "₹12,34,567.89"},
+                {"id": "3", "revenue": "₹1,23,45,678.90"},
+            ],
+        )
+        res_dot = MaskingEngine(MaskConfig(salt="in-salt", jitter={"revenue": 0.05}, number_format="dot")).process_tables([tbl_in])
+        self.assertEqual(res_dot.masked_tables[0].rows[0]["revenue"], "₹1,23,456.78")
+        self.assertEqual(res_dot.jitter_summaries[0].count, 0)
+        self.assertEqual(res_dot.jitter_summaries[0].skipped_unparsed, 3)
+        self.assertTrue(any("Indian 3-2-2" in w for w in res_dot.jitter_summaries[0].warnings))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_p = Path(tmp)
+            src_csv = tmp_p / "india_sales.csv"
+            out_dir = tmp_p / "masked"
+            html_rep = tmp_p / "audit.html"
+            md_rep = tmp_p / "audit.md"
+            json_rep = tmp_p / "audit.json"
+            src_csv.write_text(
+                "customer_id,full_name,revenue\n"
+                "CUST-1,Ananya Sharma,\"₹1,23,456.78\"\n"
+                "CUST-2,Vikram Patel,\"₹12,34,567.89\"\n"
+                "CUST-3,Priya Nair,\"₹1,23,45,678.90\"\n",
+                encoding="utf-8",
+            )
+            out, err = io.StringIO(), io.StringIO()
+            with redirect_stdout(out), redirect_stderr(err):
+                rc = cli.main(
+                    [
+                        "mask", str(src_csv),
+                        "--keys", "customer_id",
+                        "--jitter-amounts", "0.05",
+                        "--number-format", "indian",
+                        "--salt", "india-cli-salt",
+                        "--out", str(out_dir),
+                        "--report", str(html_rep),
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            self.assertEqual(err.getvalue(), "")
+            m_tbl = load_table(out_dir / "india_sales.csv")
+            for row in m_tbl.rows:
+                val = row["revenue"]
+                self.assertTrue(val.startswith("₹"))
+                p_chk, p_err = parse_numeric(val, number_format="indian")
+                self.assertIsNone(p_err)
+                self.assertEqual(p_chk.grouping, "indian")
+            self.assertIn("Jittered", html_rep.read_text(encoding="utf-8"))
+            self.assertIn("Unchanged", html_rep.read_text(encoding="utf-8"))
+
+            cfg_p = tmp_p / "in_policy.json"
+            cfg_p.write_text(
+                json.dumps({"keys": ["customer_id"], "jitter_amounts": 0.05, "number_format": "indian"}),
+                encoding="utf-8",
+            )
+            with redirect_stdout(io.StringIO()):
+                rc_md = cli.main(
+                    ["mask", str(src_csv), "--config", str(cfg_p), "--salt", "india-cli-salt", "--out", str(tmp_p / "m2"), "--report", str(md_rep)]
+                )
+                rc_js = cli.main(
+                    ["mask", str(src_csv), "--config", str(cfg_p), "--salt", "india-cli-salt", "--out", str(tmp_p / "m3"), "--report", str(json_rep)]
+                )
+            self.assertEqual(rc_md, 0)
+            self.assertEqual(rc_js, 0)
+            self.assertIn("| Jittered | Unchanged |", md_rep.read_text(encoding="utf-8"))
+            jdata = json.loads(json_rep.read_text(encoding="utf-8"))
+            self.assertEqual(jdata["jitter_summary"][0]["count"], 3)
+            self.assertEqual(jdata["jitter_summary"][0]["skipped_unparsed"], 0)
+            self.assertAlmostEqual(jdata["jitter_summary"][0]["source_sum"], 13703703.57, places=2)
+
+    def test_022_auto_mode_ambiguity_refusal_and_mixed_locale_handling(self):
+        tbl = TableData(
+            "mixed.csv", Path("mixed.csv"), "csv", ["id", "amount"],
+            [
+                {"id": "1", "amount": "$1,234.56"},
+                {"id": "2", "amount": "€1.234,56"},
+                {"id": "3", "amount": "₹1,23,456.78"},
+                {"id": "4", "amount": "1,234"},
+                {"id": "5", "amount": "$1,000"},
+                {"id": "6", "amount": "1.234"},
+                {"id": "7", "amount": "12.345"},
+                {"id": "8", "amount": "N/A"},
+                {"id": "9", "amount": ""},
+                {"id": "10", "amount": "99,50"},
+                {"id": "11", "amount": "0.123"},
+                {"id": "12", "amount": "1,234,567"},
+                {"id": "13", "amount": "1.234.567"},
+            ],
+        )
+        res = MaskingEngine(MaskConfig(salt="auto-salt", jitter={"amount": 0.05}, number_format="auto")).process_tables([tbl])
+        rows = res.masked_tables[0].rows
+
+        self.assertEqual(rows[3]["amount"], "1,234")
+        self.assertEqual(rows[4]["amount"], "$1,000")
+        self.assertEqual(rows[5]["amount"], "1.234")
+        self.assertEqual(rows[6]["amount"], "12.345")
+        self.assertEqual(rows[7]["amount"], "N/A")
+        self.assertEqual(rows[8]["amount"], "")
+
+        self.assertTrue(rows[0]["amount"].startswith("$") and "." in rows[0]["amount"])
+        self.assertTrue(rows[1]["amount"].startswith("€") and "," in rows[1]["amount"])
+        self.assertTrue(rows[2]["amount"].startswith("₹") and rows[2]["amount"].count(",") == 2)
+        self.assertIn(",", rows[9]["amount"])
+        self.assertTrue(rows[10]["amount"].startswith("0."))
+        self.assertEqual(rows[11]["amount"].count(","), 2)
+        self.assertEqual(rows[12]["amount"].count("."), 2)
+
+        js = res.jitter_summaries[0]
+        self.assertEqual(js.count, 7)
+        self.assertEqual(js.skipped_unparsed, 5)
+        self.assertTrue(any("mixed numeric conventions detected" in w for w in js.warnings))
+        self.assertTrue(any("ambiguous separator" in w for w in js.warnings))
+
+    def test_022_scientific_notation_and_exponent_boundaries(self):
+        p1, _ = parse_numeric("9.99E+02", number_format="dot")
+        self.assertEqual(format_numeric(Decimal("999.6"), p1), "1.00E+03")
+        self.assertEqual(format_numeric(Decimal("999.4"), p1), "9.99E+02")
+
+        p2, _ = parse_numeric("9.99e-01", number_format="dot")
+        self.assertEqual(format_numeric(Decimal("0.9996"), p2), "1.00e00")
+
+        p3, _ = parse_numeric("9.99e+01", number_format="dot")
+        self.assertEqual(format_numeric(Decimal("0.9996"), p3), "1.00e+00")
+
+        p4, _ = parse_numeric("9.99e-21", number_format="dot")
+        self.assertEqual(format_numeric(Decimal("9.996e-21"), p4), "1.00e-20")
+
+        p5, _ = parse_numeric("2,5E+03", number_format="comma")
+        self.assertEqual(format_numeric(Decimal("2400"), p5), "2,4E+03")
+
+        tbl = TableData(
+            "sci.csv", Path("sci.csv"), "csv", ["id", "val"],
+            [
+                {"id": "1", "val": "2.5E+03"},
+                {"id": "2", "val": "2.50E+03"},
+                {"id": "3", "val": "1e5"},
+                {"id": "4", "val": "-3.14e-2"},
+                {"id": "5", "val": "$1.50E+06"},
+                {"id": "6", "val": "1.23E+40"},
+                {"id": "7", "val": "9.87E-30"},
+            ],
+        )
+        res = MaskingEngine(MaskConfig(salt="sci-salt", jitter={"val": 0.05}, number_format="dot")).process_tables([tbl])
+        self.assertEqual(res.jitter_summaries[0].count, 7)
+        self.assertEqual(res.jitter_summaries[0].skipped_unparsed, 0)
+        out_vals = [r["val"] for r in res.masked_tables[0].rows]
+        self.assertRegex(out_vals[0], r"^\d\.\dE\+\d{2}$")
+        self.assertRegex(out_vals[1], r"^\d\.\d{2}E\+\d{2}$")
+        self.assertRegex(out_vals[2], r"^\de\d+$")
+        self.assertRegex(out_vals[3], r"^-\d\.\d{2}e-\d+$")
+        self.assertRegex(out_vals[4], r"^\$\d\.\d{2}E\+\d{2}$")
+        self.assertRegex(out_vals[5], r"^\d\.\d{2}E\+40$")
+        self.assertRegex(out_vals[6], r"^\d\.\d{2}E-(?:29|30|31)$")
+
+    def test_022_boundaries_negative_zero_large_grouped_and_extreme_decimals(self):
+        tbl = TableData(
+            "zeros.csv", Path("zeros.csv"), "csv", ["id", "amt"],
+            [
+                {"id": "1", "amt": "-0"},
+                {"id": "2", "amt": "-0.00"},
+                {"id": "3", "amt": "-$0.00"},
+                {"id": "4", "amt": "($0.00)"},
+                {"id": "5", "amt": "(0.00)"},
+                {"id": "6", "amt": "0"},
+                {"id": "7", "amt": "$0"},
+                {"id": "8", "amt": "500"},
+                {"id": "9", "amt": "$1,250"},
+                {"id": "10", "amt": "(1,250)"},
+                {"id": "11", "amt": "123,456,789,012,345,678"},
+                {"id": "12", "amt": "999999999999999999999999.99"},
+                {"id": "13", "amt": "0.0000000000012345"},
+            ],
+        )
+        res = MaskingEngine(MaskConfig(salt="zero-salt", jitter={"amt": 0.05}, number_format="dot")).process_tables([tbl])
+        rows = [r["amt"] for r in res.masked_tables[0].rows]
+        self.assertEqual(rows[0], "0")
+        self.assertEqual(rows[1], "0.00")
+        self.assertEqual(rows[2], "$0.00")
+        self.assertEqual(rows[3], "$0.00")
+        self.assertEqual(rows[4], "0.00")
+        self.assertEqual(rows[5], "0")
+        self.assertEqual(rows[6], "$0")
+        self.assertNotIn(".", rows[7])
+        self.assertTrue(rows[8].startswith("$") and "," in rows[8] and "." not in rows[8])
+        self.assertTrue(rows[9].startswith("(") and rows[9].endswith(")") and "," in rows[9] and "." not in rows[9])
+        self.assertEqual(rows[10].count(","), 5)
+        self.assertEqual(len(rows[11].split(".")[1]), 2)
+        self.assertEqual(len(rows[12].split(".")[1]), 16)
+        self.assertEqual(res.jitter_summaries[0].skipped_unparsed, 0)
+
+    def test_022_decimal_overflow_beyond_float64_and_strict_json(self):
+        # 1. Positive and negative finite Decimals beyond IEEE-754 float64 (~1.797e308)
+        for label, raw_val in [("pos_ovf.csv", "1.50E+400"), ("neg_ovf.csv", "-1.50E+400")]:
+            tbl = TableData(label, Path(label), "csv", ["amt"], [{"amt": raw_val}])
+            res = MaskingEngine(MaskConfig(salt="ovf-salt", jitter={"amt": 0.05})).process_tables([tbl])
+            js = res.jitter_summaries[0]
+            self.assertEqual(js.count, 1)
+            self.assertTrue(js.sum_overflow)
+            self.assertIsNone(js.source_sum)
+            self.assertIsNone(js.masked_sum)
+            self.assertIsNotNone(js.source_sum_decimal)
+            self.assertIsNotNone(js.masked_sum_decimal)
+            self.assertIsNotNone(js.sum_delta_pct)
+            self.assertLessEqual(abs(js.sum_delta_pct), 5.05)
+            self.assertTrue(any("exceeds IEEE-754 float64 range" in w for w in js.warnings))
+
+            # Strict RFC 8259 JSON report (allow_nan=False) must succeed with null, NEVER Infinity
+            json_str = render_json_report(res)
+            self.assertNotIn("Infinity", json_str)
+            self.assertNotIn("NaN", json_str)
+            parsed_json = json.loads(json_str)
+            js_json = parsed_json["jitter_summary"][0]
+            self.assertIsNone(js_json["source_sum"])
+            self.assertIsNone(js_json["masked_sum"])
+            self.assertTrue(js_json["sum_overflow"])
+            self.assertIsNotNone(js_json["source_sum_decimal"])
+            self.assertIsNotNone(js_json["masked_sum_decimal"])
+
+            # Markdown and HTML reports render cleanly with no Infinity and no format crash
+            md_str = render_markdown_report(res)
+            html_str = render_html_report(res)
+            self.assertNotIn("Infinity", md_str)
+            self.assertNotIn("Infinity", html_str)
+            self.assertIn("(>float64)", md_str)
+            self.assertIn("(&gt;float64)", html_str)
+
+        # 2. Multi-row sum overflow (each row fits in float64, sum 2.00E+308 exceeds float64)
+        tbl_sum_ovf = TableData(
+            "sum_ovf.csv", Path("sum_ovf.csv"), "csv", ["amt"],
+            [{"amt": "1.00E+308"}, {"amt": "1.00E+308"}],
+        )
+        res_sum = MaskingEngine(MaskConfig(salt="sum-ovf-salt", jitter={"amt": 0.05})).process_tables([tbl_sum_ovf])
+        js_sum = res_sum.jitter_summaries[0]
+        self.assertTrue(js_sum.sum_overflow)
+        self.assertIsNone(js_sum.source_sum)
+        self.assertIsNone(js_sum.masked_sum)
+        self.assertEqual(js_sum.source_sum_decimal, "2E+308")
+        json_sum = render_json_report(res_sum)
+        self.assertNotIn("Infinity", json_sum)
+
+        # 3. Backward-compatible jitter_value() raises OverflowError (never returns inf/-inf),
+        #    while jitter_value_decimal() returns exact finite Decimals cleanly
+        eng = MaskingEngine(MaskConfig(salt="ovf-salt", jitter={"amt": 0.05}))
+        for raw_val in ("1.50E+400", "-1.50E+400"):
+            with self.assertRaises(OverflowError):
+                eng.jitter_value("ovf.csv", 0, "amt", raw_val, 0.05)
+            d_str, d_pair = eng.jitter_value_decimal("ovf.csv", 0, "amt", raw_val, 0.05)
+            self.assertIsNotNone(d_pair)
+            self.assertIsInstance(d_pair[0], Decimal)
+            self.assertIsInstance(d_pair[1], Decimal)
+            self.assertTrue(d_pair[0].is_finite() and d_pair[1].is_finite())
+            self.assertIn("E+400", d_str)
+
+        # 4. CLI end-to-end with overflow CSV + JSON report succeeds cleanly without Infinity
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_p = Path(tmp)
+            src_csv = tmp_p / "huge.csv"
+            rep_json = tmp_p / "audit.json"
+            src_csv.write_text("id,amt\n1,1.50E+400\n", encoding="utf-8")
+            out, err = io.StringIO(), io.StringIO()
+            with redirect_stdout(out), redirect_stderr(err):
+                rc = cli.main(
+                    ["mask", str(src_csv), "--jitter", "amt:0.05", "--salt", "s", "--out", str(tmp_p / "m"), "--report", str(rep_json)]
+                )
+            self.assertEqual(rc, 0)
+            self.assertNotIn("inf", out.getvalue().lower())
+            self.assertIn("exceeds IEEE-754 float64 range", err.getvalue())
+            self.assertNotIn("Infinity", rep_json.read_text(encoding="utf-8"))
+
+    def test_022_invalid_currencies_malformed_and_invalid_jitter_fractions(self):
+        bad_vals = [
+            "USD 500",
+            "$$100.00",
+            "$100.00€",
+            "€ 100 $",
+            "(-500.00)",
+            "--500.00",
+            "1,23",
+            "1,2345",
+            "12,345,67",
+            "1..23",
+            "NaN",
+            "inf",
+            "-Infinity",
+            "100%",
+            "99,50",
+            "1.234,56",
+        ]
+        tbl = TableData(
+            "bad.csv", Path("bad.csv"), "csv", ["id", "amt"],
+            [{"id": str(i), "amt": v} for i, v in enumerate(bad_vals)],
+        )
+        res = MaskingEngine(MaskConfig(salt="bad-salt", jitter={"amt": 0.05}, number_format="dot")).process_tables([tbl])
+        for i, orig in enumerate(bad_vals):
+            self.assertEqual(res.masked_tables[0].rows[i]["amt"], orig)
+        js = res.jitter_summaries[0]
+        self.assertEqual(js.count, 0)
+        self.assertEqual(js.skipped_unparsed, len(bad_vals))
+        self.assertTrue(any(f"total skipped: {len(bad_vals)}" in w for w in js.warnings))
+
+        for bad_pct in (-0.01, 1.01, float("nan"), float("inf"), float("-inf"), True):
+            with self.assertRaises(ValueError):
+                MaskingEngine(MaskConfig(jitter={"amt": bad_pct}))
+            with self.assertRaises(ValueError):
+                MaskingEngine(MaskConfig(jitter_amounts=bad_pct))
+            eng = MaskingEngine(MaskConfig(salt="s"))
+            with self.assertRaises(ValueError):
+                eng.jitter_value("t.csv", 0, "amt", "100.00", bad_pct)
+
+        with self.assertRaises(ValueError):
+            MaskingEngine(MaskConfig(number_format="invalid_locale"))
+
+        eng0 = MaskingEngine(MaskConfig(salt="s", jitter={"amt": 0.0}))
+        self.assertEqual(eng0.jitter_value("t.csv", 0, "amt", "$500.00", 0.0), ("$500.00", None))
+        eng1 = MaskingEngine(MaskConfig(salt="s", jitter={"amt": 1.0}))
+        out1, pair1 = eng1.jitter_value("t.csv", 0, "amt", "$500.00", 1.0)
+        self.assertIsNotNone(pair1)
+        self.assertGreaterEqual(pair1[1], 0.0)
+        self.assertLessEqual(pair1[1], 1000.0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_p = Path(tmp)
+            src_csv = tmp_p / "c.csv"
+            src_csv.write_text("revenue\n100.00\n", encoding="utf-8")
+            for bad_args in (
+                ["mask", str(src_csv), "--jitter", "revenue:1.5", "--out", str(tmp_p / "o1")],
+                ["mask", str(src_csv), "--jitter", "revenue:-0.1", "--out", str(tmp_p / "o2")],
+                ["mask", str(src_csv), "--jitter", "revenue:nan", "--out", str(tmp_p / "o3")],
+                ["mask", str(src_csv), "--jitter-amounts", "1.2", "--out", str(tmp_p / "o4")],
+                ["mask", str(src_csv), "--jitter-amounts", "-0.05", "--out", str(tmp_p / "o5")],
+            ):
+                err = io.StringIO()
+                with redirect_stderr(err):
+                    rc = cli.main(bad_args)
+                self.assertEqual(rc, 2)
+                self.assertIn("Error:", err.getvalue())
+
+            bad_cfg = tmp_p / "bad_policy.json"
+            bad_cfg.write_text(json.dumps({"jitter": {"revenue": 2.0}}), encoding="utf-8")
+            err = io.StringIO()
+            with redirect_stderr(err):
+                rc = cli.main(["mask", str(src_csv), "--config", str(bad_cfg), "--out", str(tmp_p / "o6")])
+            self.assertEqual(rc, 2)
+            self.assertIn("Error:", err.getvalue())
+
+    def test_022_warnings_and_reports_never_expose_raw_cell_data(self):
+        sentinels = [
+            "₹9,87,654.32",
+            "€88,77",
+            "SECRET_FIN_TOKEN_4242",
+            "USD 777666",
+            "$$555444.33",
+            "1,234,56",
+            "ACME_PRIVATE_MEMO_99",
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_p = Path(tmp)
+            src_csv = tmp_p / "sensitive_fin.csv"
+            out_dir = tmp_p / "masked"
+            html_rep = tmp_p / "rep.html"
+            md_rep = tmp_p / "rep.md"
+            json_rep = tmp_p / "rep.json"
+
+            lines = ["customer_id,revenue"] + [f'CUST-{i},"{v}"' for i, v in enumerate(sentinels, start=1)]
+            src_csv.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+            stdout_buf, stderr_buf = io.StringIO(), io.StringIO()
+            with redirect_stdout(stdout_buf), redirect_stderr(stderr_buf):
+                rc1 = cli.main(
+                    [
+                        "mask", str(src_csv),
+                        "--keys", "customer_id",
+                        "--jitter", "revenue:0.05",
+                        "--number-format", "dot",
+                        "--salt", "priv-salt",
+                        "--out", str(out_dir),
+                        "--report", str(html_rep),
+                    ]
+                )
+            with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                cli.main(
+                    ["mask", str(src_csv), "--keys", "customer_id", "--jitter", "revenue:0.05", "--salt", "priv-salt", "--out", str(tmp_p / "m2"), "--report", str(md_rep)]
+                )
+                cli.main(
+                    ["mask", str(src_csv), "--keys", "customer_id", "--jitter", "revenue:0.05", "--salt", "priv-salt", "--out", str(tmp_p / "m3"), "--report", str(json_rep)]
+                )
+
+            self.assertEqual(rc1, 0)
+            all_outputs = "\n".join([
+                stdout_buf.getvalue(),
+                stderr_buf.getvalue(),
+                html_rep.read_text(encoding="utf-8"),
+                md_rep.read_text(encoding="utf-8"),
+                json_rep.read_text(encoding="utf-8"),
+            ])
+
+            for raw_val in sentinels:
+                self.assertNotIn(raw_val, all_outputs, msg=f"Raw cell value {raw_val!r} leaked in warnings/reports!")
+            self.assertNotIn("987654", all_outputs)
+            self.assertNotIn("777666", all_outputs)
+            self.assertNotIn("555444", all_outputs)
+
+            err_txt = stderr_buf.getvalue()
+            self.assertIn("sensitive_fin.csv", err_txt)
+            self.assertIn("revenue", err_txt)
+            self.assertIn("row 1", err_txt)
+            self.assertIn("skipped (", err_txt)
+            self.assertIn(f"total skipped: {len(sentinels)}", err_txt)
+            self.assertIn("Numeric Parsing Warnings", html_rep.read_text(encoding="utf-8"))
+            self.assertIn("### Numeric Parsing Warnings", md_rep.read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

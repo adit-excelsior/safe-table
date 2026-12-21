@@ -159,7 +159,8 @@ safe-table mask <files_or_dirs...> --out <dir> [options]
 | `--keep COL1,COL2` |  -  | Explicitly keep columns untouched (overrides auto-detection) |
 | `--scrub COL1,COL2` |  -  | Force inline free-text PII scrubbing on additional text columns |
 | `--jitter COL:FRAC` |  -  | Apply bounded deterministic noise to specific numeric columns (e.g., `--jitter annual_revenue:0.05 --jitter amount_usd:0.08`). Can be repeated or comma-separated |
-| `--jitter-amounts FRAC` | `0.0` | Auto-jitter all detected financial/metric columns by `±FRAC` (e.g., `0.05` for `±5%`) |
+| `--jitter-amounts FRAC` | `0.0` | Auto-jitter all detected financial/metric columns by `±FRAC` (e.g., `0.05` for `±5%`; must be finite in `[0, 1]`) |
+| `--number-format MODE` | `dot` | Numeric locale convention for jitter parsing: `dot` (`1,234.56`), `comma` (`1.234,56`), `indian` (`1,23,456.78`), or `auto` (strictly unambiguous per-cell parsing; refuses ambiguous values like `1,234` with a privacy-safe warning) |
 | `--shift-dates DAYS` | `0` | Deterministically shift ISO dates (`YYYY-MM-DD` / timestamps) by `±DAYS` using a consistent per-entity offset so inter-event intervals remain exact |
 | `--style realistic \| token` | `realistic` | `realistic` generates fictional names/companies/streets; `token` emits compact tokens (`PERSON_A1B2C3D4`, `ORG_...`, `ADDR_...`) which reduce realistic-pool collisions but do not guarantee collision-free or order-independent mappings |
 | `--preserve-domain` | `false` | Retain original email domains (`user_1a2b3c4d@company.com`) instead of `@example.invalid` |
@@ -285,7 +286,17 @@ Any flag passed directly on the command line (such as `--style token` or `--salt
 | **Person Name** | `Ananya Sharma` | `Arjun Sinclair` | `PERSON_4F91C2A0` |
 | **Company** | `Northwind Retail` | `Harborline Labs` | `ORG_9D3E71B2` |
 | **Date Shift** (`--shift-dates 14`) | Signup `2025-01-12`, Order `2025-01-20` (+8d) | Signup `2025-01-14`, Order `2025-01-22` (+8d exact!) | Same |
-| **Numeric Jitter** (`±5%`) | `$145,000.00` | `$143,364.37` *(preserves symbol, commas, decimals)* | Same |
+| **Numeric Jitter** (`±5%`, `Decimal` + `ROUND_HALF_EVEN`) | `-$500.00`, `($120.00)`, `€1.234,56`, `₹1,23,456.78`, `2.5E+03` | Preserves currency symbol/position, sign/parentheses, grouping (`dot`/`comma`/`indian`), decimal precision, and scientific notation | Same |
+
+---
+
+#### Numeric Jitter Precision, Rounding & Locale Handling
+
+* **Exact `Decimal` arithmetic (`ROUND_HALF_EVEN`):** Numeric parsing, multiplicative jitter, rounding, formatting, and audit sum calculations run inside an isolated Python `decimal.Decimal` context using banker's rounding (`ROUND_HALF_EVEN`). Rounded negative zero (`-$0.00`, `($0.00)`) is normalized to positive zero (`$0.00`).
+* **Global run-level `--number-format`:** Applies uniformly across all jittered columns in a run (`dot`, `comma`, `indian`, or `auto`, also configurable via `"number_format"` in `policy.json`).
+* **How `auto` handles ambiguity and mixed locales:** `auto` evaluates strictly per cell and never guesses ambiguous single-separator values (`1,234`, `$1,000`, `1.234`, `12.345`). Ambiguous, locale-mismatched, malformed, or non-finite values (`NaN`, `Infinity`) are left unchanged verbatim and reported via privacy-safe warnings (containing only table name, column name, row number, skip reason, and total skipped count, never raw cell values). If a column contains multiple unambiguous conventions under `auto` (for example `$1,234.56` and `€1.234,56`), each cell preserves its own convention and a mixed-convention warning is logged.
+* **Values beyond IEEE-754 float64 range:** Finite `Decimal` values exceeding float64 range (above `~1.797e308`) are never silently converted to `Infinity`. `JitterSummary` sets `source_sum` / `masked_sum` to `null` (`sum_overflow: true`), provides compact `source_sum_decimal` / `masked_sum_decimal` strings, emits a warning, and `render_json_report()` enforces strict RFC 8259 JSON (`allow_nan=False`). In the Python API, `jitter_value()` raises `OverflowError` on float64 overflow; use `jitter_value_decimal()` or `process_tables()` for arbitrary-precision `Decimal` values.
+* **Valid jitter fractions:** Jitter fractions must be finite numbers in `[0.0, 1.0]`. Negative values, fractions `> 1.0`, `NaN`, or `Infinity` raise a clear error.
 
 ---
 
@@ -331,7 +342,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: adit-excelsior/safe-table@v0.2.1
+      - uses: adit-excelsior/safe-table@v0.2.2
         with:
           path: "data/"
           fail-on-pii: "true"
@@ -359,7 +370,7 @@ jobs:
 `unmask` restores pseudonymized entities (IDs, names, emails, companies, phones, IPs). Numeric jitter (`--jitter`) and date shifts (`--shift-dates`) are intentionally one-way privacy perturbations.
 
 **Q: Can I mask two batches on different days and still join them together?**  
-For small/low-collision batches, set the same `SAFE_TABLE_SALT` environment variable on both runs. Note that in `0.2.1`, collision retries still depend on row encounter order and batch inputs, so cross-run determinism can drift when collisions occur (using `--style token` reduces realistic-pool collisions compared to small word lists, though full order-independent cross-run determinism is planned for `0.4.0`).
+For small/low-collision batches, set the same `SAFE_TABLE_SALT` environment variable on both runs. Note that in `0.2.2`, collision retries still depend on row encounter order and batch inputs, so cross-run determinism can drift when collisions occur (using `--style token` reduces realistic-pool collisions compared to small word lists, though full order-independent cross-run determinism is planned for `0.4.0`).
 
 **Q: Does `safe-table` make any network requests or send data to an API?**  
 Never. It uses only Python's standard library (`csv`, `json`, `hmac`, `hashlib`, `re`, `datetime`) and works completely air-gapped.

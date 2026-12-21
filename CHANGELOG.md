@@ -2,6 +2,21 @@
 
 All notable changes to `safe-table` will be documented in this file.
 
+## [0.2.2] - 2026-12-22
+### Fixed
+- **Decimal precision for financial jitter (`safe_table/numeric.py` and `safe_table/engine.py`):** Replaced binary `float` arithmetic in numeric jitter with Python standard-library `decimal.Decimal` inside an isolated `localcontext()` using explicit `ROUND_HALF_EVEN` (banker's rounding), eliminating binary floating-point drift on monetary values and high-precision decimals while keeping HMAC-SHA256 deterministic seeding compatible.
+- **Negative and parenthesised currency formats:** Fixed parsing and round-trip formatting for signed currencies (`-$500.00`, `$-500.00`, `+$1,250.50`), trailing currency symbols (`99,50 €`), and accounting parentheses (`($120.00)`, `$(120.00)`, `(1,240.50)`), normalizing rounded negative zero cleanly to positive zero.
+- **European decimal and Indian 3-2-2 grouping without silent corruption:** Fixed comma-decimal formats (`99,50`, `€99,50`, `1.234,56`, `-€1.234.567,89`) and Indian lakh/crore 3-2-2 grouping (`₹1,23,456.78`, `₹12,34,567.89`, `₹1,23,45,678.90`) with strict grouping validation so locale-mismatched values are left unchanged with warnings instead of silently corrupted.
+- **Scientific notation preservation:** Fixed parsing and formatting for scientific notation (`2.5E+03`, `1e5`, `-3.14e-2`, `2,5E+03`), preserving `e`/`E` casing, exponent sign, exponent zero-padding width, mantissa precision, and clean rounding across exponent boundaries (e.g., `9.996E+02` -> `1.00E+03`).
+- **Safe handling of finite Decimal values beyond IEEE-754 float64 range:** Prevented finite `Decimal` values exceeding float64 range from silently becoming `Infinity` in `JitterSummary`, JSON audit reports (enforced with `json.dumps(..., allow_nan=False)`), or `jitter_value()`. Summary sums report `null` with `sum_overflow=true`, compact `source_sum_decimal`/`masked_sum_decimal` strings, and an explicit warning; `jitter_value()` raises `OverflowError` directing callers to `jitter_value_decimal()` or `process_tables()`.
+- **Input validation & non-finite safety:** Rejected `NaN`, `Infinity`, malformed groupings, invalid currency formats, and out-of-range jitter fractions (`< 0`, `> 1`, non-finite) cleanly instead of distorting values or crashing.
+
+### Added
+- **Explicit `--number-format {dot,comma,indian,auto}` option:** Added to `safe-table mask`, `MaskConfig.number_format`, and `policy.json` (defaults to `dot` for backward compatibility). Use `comma` for European formats, `indian` for Indian 3-2-2 grouping, or `auto` for strictly per-cell unambiguous parsing that refuses ambiguous values (such as `1,234` or `1.234`) instead of guessing.
+- **Exact Decimal Python API (`MaskingEngine.jitter_value_decimal()`):** Added a Decimal-native single-cell jitter method for callers handling arbitrary-precision values or values beyond float64 range.
+- **Privacy-safe jitter parse warnings:** Added `skipped_unparsed` and `warnings` fields to `JitterSummary` (surfaced in CLI `stderr` and JSON/Markdown/HTML audit reports) reporting table name, column name, row number, skip reason, and total skipped count without ever exposing raw cell values.
+- **Comprehensive regression and boundary test suite:** Added synthetic financial tests covering backward compatibility, `Decimal` precision, `ROUND_HALF_EVEN` rounding, Indian 3-2-2 grouping, `auto` mixed-locale/ambiguity refusal, scientific notation exponent boundaries, float64 overflow handling (including strict JSON output), invalid currencies/jitter fractions, and warning privacy.
+
 ## [0.2.1] - 2026-12-21
 ### Fixed
 - **Fail-closed verification (`verify_no_leaks` and `safe-table verify`):** Standalone `safe-table verify` now shares the exact column classification logic (`build_column_plans`) used by `mask`, accepts `--keys`, `--no-auto-keys`, `--mask`, `--keep`, `--scrub`, `--sheets`, `--config`, and multiple `--source`/`--masked` paths, checks free-text regex PII tokens extracted from source cells, checks short (`1..3` char) raw structured values in their corresponding column, and verifies that every source table/sheet exists in the masked output.

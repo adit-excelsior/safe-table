@@ -34,8 +34,22 @@ def build_audit_dict(result: MaskResult) -> Dict[str, Any]:
     }
 
 
+def _fmt_summary_sum(val: Any, exact_str: Any) -> str:
+    if val is not None:
+        return f"{val:,.2f}"
+    if exact_str:
+        return f"{exact_str} (>float64)"
+    return "N/A (>float64)"
+
+
+def _fmt_summary_pct(val: Any, signed: bool = False) -> str:
+    if val is None:
+        return "N/A"
+    return f"{val:+.3f}%" if signed else f"{val:.3f}%"
+
+
 def render_json_report(result: MaskResult) -> str:
-    return json.dumps(build_audit_dict(result), indent=2)
+    return json.dumps(build_audit_dict(result), indent=2, allow_nan=False)
 
 
 def render_markdown_report(result: MaskResult) -> str:
@@ -100,15 +114,25 @@ def render_markdown_report(result: MaskResult) -> str:
                 "",
                 "## Numeric Distribution Drift (Jitter)",
                 "",
-                "| Table | Column | Rows | Source Sum | Masked Sum | Sum Delta % | Max Row Delta % |",
-                "| :--- | :--- | ---: | ---: | ---: | ---: | ---: |",
+                "| Table | Column | Jittered | Unchanged | Source Sum | Masked Sum | Sum Delta % | Max Row Delta % |",
+                "| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |",
             ]
         )
+        jitter_warnings = []
         for js in result.jitter_summaries:
+            src_disp = _fmt_summary_sum(js.source_sum, js.source_sum_decimal)
+            msk_disp = _fmt_summary_sum(js.masked_sum, js.masked_sum_decimal)
+            delta_disp = _fmt_summary_pct(js.sum_delta_pct, signed=True)
+            max_disp = _fmt_summary_pct(js.max_row_delta_pct, signed=False)
             lines.append(
-                f"| `{js.table}` | `{js.column}` | {js.count} | {js.source_sum:,.2f} | "
-                f"{js.masked_sum:,.2f} | {js.sum_delta_pct:+.3f}% | {js.max_row_delta_pct:.3f}% |"
+                f"| `{js.table}` | `{js.column}` | {js.count} | {js.skipped_unparsed} | {src_disp} | "
+                f"{msk_disp} | {delta_disp} | {max_disp} |"
             )
+            jitter_warnings.extend(js.warnings)
+        if jitter_warnings:
+            lines.extend(["", "### Numeric Parsing Warnings", ""])
+            for w in jitter_warnings:
+                lines.append(f"- {w}")
 
     return "\n".join(lines) + "\n"
 
@@ -177,23 +201,35 @@ def render_html_report(result: MaskResult) -> str:
     jitter_section = ""
     if result.jitter_summaries:
         js_rows = []
+        jitter_warnings = []
         for js in result.jitter_summaries:
+            src_disp = _fmt_summary_sum(js.source_sum, js.source_sum_decimal)
+            msk_disp = _fmt_summary_sum(js.masked_sum, js.masked_sum_decimal)
+            delta_disp = _fmt_summary_pct(js.sum_delta_pct, signed=True)
+            max_disp = _fmt_summary_pct(js.max_row_delta_pct, signed=False)
             js_rows.append(
                 f"<tr><td><code>{esc(js.table)}</code></td>"
                 f"<td><code>{esc(js.column)}</code></td>"
                 f"<td>{js.count}</td>"
-                f"<td>{js.source_sum:,.2f}</td>"
-                f"<td>{js.masked_sum:,.2f}</td>"
-                f"<td>{js.sum_delta_pct:+.3f}%</td>"
-                f"<td>{js.max_row_delta_pct:.3f}%</td></tr>"
+                f"<td>{js.skipped_unparsed}</td>"
+                f"<td>{esc(src_disp)}</td>"
+                f"<td>{esc(msk_disp)}</td>"
+                f"<td>{esc(delta_disp)}</td>"
+                f"<td>{esc(max_disp)}</td></tr>"
             )
+            jitter_warnings.extend(js.warnings)
+        jw_html = ""
+        if jitter_warnings:
+            jw_items = "".join(f"<li>{esc(w)}</li>" for w in jitter_warnings)
+            jw_html = f'<div class="warn-sub"><h3>Numeric Parsing Warnings</h3><ul>{jw_items}</ul></div>'
         jitter_section = f"""
         <section class="card">
           <h2>Numeric Distribution Drift (Jitter)</h2>
           <table>
-            <thead><tr><th>Table</th><th>Column</th><th>Rows</th><th>Source Sum</th><th>Masked Sum</th><th>Sum Delta</th><th>Max Row Delta</th></tr></thead>
+            <thead><tr><th>Table</th><th>Column</th><th>Jittered</th><th>Unchanged</th><th>Source Sum</th><th>Masked Sum</th><th>Sum Delta</th><th>Max Row Delta</th></tr></thead>
             <tbody>{''.join(js_rows)}</tbody>
           </table>
+          {jw_html}
         </section>"""
 
     return f"""<!DOCTYPE html>
@@ -221,6 +257,9 @@ def render_html_report(result: MaskResult) -> str:
   .warn-card {{ border-color: rgba(245,158,11,.5); }}
   .warn-card h2 {{ color: #fcd34d; }}
   .warn-card ul {{ margin: 0; padding-left: 1.25rem; color: #fde68a; font-size: .9rem; }}
+  .warn-sub {{ margin-top: 1rem; padding: .75rem 1rem; border-radius: 8px; border: 1px solid rgba(245,158,11,.45); background: rgba(245,158,11,.08); }}
+  .warn-sub h3 {{ margin: 0 0 .5rem; font-size: .95rem; color: #fcd34d; }}
+  .warn-sub ul {{ margin: 0; padding-left: 1.25rem; color: #fde68a; font-size: .86rem; }}
   table {{ width: 100%; border-collapse: collapse; font-size: .9rem; }}
   th, td {{ text-align: left; padding: .6rem .75rem; border-bottom: 1px solid var(--border); }}
   th {{ color: var(--muted); font-weight: 600; font-size: .8rem; text-transform: uppercase; }}

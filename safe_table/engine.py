@@ -6,12 +6,14 @@ free-text scrubbing, leak verification, and reversible vault engine.
 import hashlib
 import hmac
 import json
+import math
 import re
 import secrets
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta
+from decimal import Decimal, localcontext
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple, Union
 
 from .detector import (
     CARD_RE,
@@ -28,6 +30,14 @@ from .detector import (
     scan_table,
 )
 from .io_utils import TableData, infer_shared_keys
+from .numeric import (
+    DEFAULT_ROUNDING,
+    ParsedNumeric,
+    format_numeric,
+    parse_numeric,
+    validate_jitter_fraction,
+    validate_number_format,
+)
 
 FIRST_NAMES = [
     "Aarav", "Maya", "Liam", "Nora", "Zain", "Elena", "Rohan", "Clara",
@@ -85,6 +95,7 @@ class MaskConfig:
     shift_dates_days: int = 0  # if != 0, deterministic shift in [-N, +N] days
     style: str = "realistic"  # "realistic" | "token"
     preserve_domain: bool = False
+    number_format: str = "dot"  # "dot" | "comma" | "indian" | "auto"
 
 
 @dataclass
@@ -103,10 +114,15 @@ class JitterSummary:
     table: str
     column: str
     count: int
-    source_sum: float
-    masked_sum: float
-    sum_delta_pct: float
-    max_row_delta_pct: float
+    source_sum: Optional[float]
+    masked_sum: Optional[float]
+    sum_delta_pct: Optional[float]
+    max_row_delta_pct: Optional[float]
+    skipped_unparsed: int = 0
+    warnings: List[str] = field(default_factory=list)
+    sum_overflow: bool = False
+    source_sum_decimal: Optional[str] = None
+    masked_sum_decimal: Optional[str] = None
 
 
 @dataclass
@@ -132,43 +148,60 @@ class MaskResult:
     salt_fingerprint: str
 
 
-def _parse_numeric(val: str) -> Optional[Tuple[float, str, int, bool]]:
+MAX_JITTER_WARNINGS_PER_COL = 5
+
+
+def _format_overflow_decimal(val: Decimal) -> str:
+    """Format a finite Decimal that exceeds IEEE-754 float64 range as a compact string."""
+    with localcontext() as ctx:
+        ctx.prec = max(60, abs(val.adjusted()) + 20)
+        return format(val.normalize(), "E")
+
+
+def _decimal_to_summary_float(
+    val: Decimal,
+    places: int = 2,
+) -> Tuple[Optional[float], Optional[str]]:
     """
-    Parse numeric string preserving currency symbol, decimals, and comma formatting.
-    Returns (float_value, prefix_symbol, decimals, has_commas) or None.
+    Round a finite Decimal with ROUND_HALF_EVEN and convert to a finite IEEE-754 float.
+    If the finite Decimal exceeds float64 range (where Python's float() would silently
+    produce inf/-inf or raise OverflowError), returns (None, compact_decimal_str)
+    so Infinity is never emitted in JitterSummary or JSON audit reports.
     """
-    s = val.strip()
-    if not s:
-        return None
-    prefix = ""
-    if s[0] in "$€£₹":
-        prefix = s[0]
-        s = s[1:].strip()
-    has_commas = "," in s
-    clean = s.replace(",", "")
-    if clean.startswith("(") and clean.endswith(")"):
-        clean = "-" + clean[1:-1]
+    if not val.is_finite():
+        return None, None
+    if val != 0 and val.adjusted() > 308:
+        return None, _format_overflow_decimal(val)
+    with localcontext() as ctx:
+        est = max(0, abs(val.adjusted()) + 1) if val != 0 else 1
+        ctx.prec = max(60, est + places + 20)
+        rounded = val.quantize(Decimal(1).scaleb(-places), rounding=DEFAULT_ROUNDING)
+        if rounded == 0:
+            return 0.0, None
     try:
-        num = float(clean)
-    except ValueError:
-        return None
-    decimals = 0
-    if "." in clean:
-        decimals = len(clean.split(".", 1)[1])
-    return num, prefix, decimals, has_commas
+        out = float(rounded)
+    except OverflowError:
+        return None, _format_overflow_decimal(val)
+    if not math.isfinite(out):
+        return None, _format_overflow_decimal(val)
+    return out, None
 
 
-def _format_numeric(val: float, prefix: str, decimals: int, has_commas: bool) -> str:
-    if decimals > 0:
-        formatted = f"{val:,.{decimals}f}" if has_commas else f"{val:.{decimals}f}"
-    else:
-        rounded = int(round(val))
-        formatted = f"{rounded:,d}" if has_commas else str(rounded)
-    if prefix:
-        if formatted.startswith("-"):
-            return f"-{prefix}{formatted[1:]}"
-        return f"{prefix}{formatted}"
-    return formatted
+def _parse_numeric(
+    val: str,
+    number_format: str = "dot",
+) -> Optional[ParsedNumeric]:
+    """Compatibility helper delegating to exact Decimal parse_numeric()."""
+    parsed, _ = parse_numeric(val, number_format=number_format)
+    return parsed
+
+
+def _format_numeric(
+    val: Union[Decimal, int, float],
+    parsed: ParsedNumeric,
+) -> str:
+    """Compatibility helper delegating to exact Decimal format_numeric()."""
+    return format_numeric(val, parsed, rounding=DEFAULT_ROUNDING)
 
 
 def build_column_plans(
@@ -190,7 +223,11 @@ def build_column_plans(
     force_mask = set(config.mask_columns)
     force_scrub = set(config.scrub_columns)
 
-    scans: List[TableScan] = [scan_table(t, explicit_keys=config.keys) for t in tables]
+    validate_number_format(config.number_format)
+    scans: List[TableScan] = [
+        scan_table(t, explicit_keys=config.keys, number_format=config.number_format)
+        for t in tables
+    ]
     plans: Dict[str, Dict[str, Tuple[str, str]]] = {}
     column_actions_summary: Dict[str, Dict[str, str]] = {}
 
@@ -265,6 +302,10 @@ class MaskingEngine:
     """Deterministic multi-table pseudonymization engine."""
 
     def __init__(self, config: MaskConfig):
+        validate_number_format(config.number_format)
+        validate_jitter_fraction(config.jitter_amounts, label="jitter_amounts")
+        for col_name, frac in config.jitter.items():
+            validate_jitter_fraction(frac, label=col_name)
         self.config = config
         self.salt = config.salt or secrets.token_hex(16)
         self.salt_bytes = self.salt.encode("utf-8")
@@ -288,6 +329,13 @@ class MaskingEngine:
         """Deterministic float in [-1.0, +1.0]."""
         raw_int = self._digest_int(namespace, value)
         return (raw_int / ((1 << 64) - 1)) * 2.0 - 1.0
+
+    def _digest_unit_decimal(self, namespace: str, value: str) -> Decimal:
+        """Deterministic exact Decimal ratio in [-1, +1] using existing 64-bit HMAC seed."""
+        raw_int = self._digest_int(namespace, value)
+        with localcontext() as ctx:
+            ctx.prec = 60
+            return (Decimal(raw_int) / Decimal((1 << 64) - 1)) * Decimal(2) - Decimal(1)
 
     def pseudonymize(self, category: str, value: str, key_namespace: Optional[str] = None) -> str:
         raw = value.strip()
@@ -391,19 +439,88 @@ class MaskingEngine:
             self._entity_replacements[raw] = masked
         return masked
 
-    def jitter_value(self, table_name: str, row_idx: int, col: str, raw: str, pct: float) -> Tuple[str, Optional[Tuple[float, float]]]:
-        parsed = _parse_numeric(raw)
-        if parsed is None or pct <= 0:
-            return raw, None
-        orig, prefix, decimals, has_commas = parsed
-        unit = self._digest_unit_float(f"jitter:{table_name}:{col}", f"{row_idx}:{raw}")
-        factor = 1.0 + (unit * pct)
-        new_val = orig * factor
-        formatted = _format_numeric(new_val, prefix, decimals, has_commas)
-        # Re-parse formatted so audit stats match exact written output
-        written_parsed = _parse_numeric(formatted)
-        written_val = written_parsed[0] if written_parsed else new_val
-        return formatted, (orig, written_val)
+    def _jitter_cell(
+        self,
+        table_name: str,
+        row_idx: int,
+        col: str,
+        raw: str,
+        pct: Union[int, float, Decimal],
+    ) -> Tuple[str, Optional[Tuple[Decimal, Decimal]], Optional[str], str]:
+        """
+        Apply exact Decimal jitter to a single cell.
+        Returns (output_str, (orig_decimal, written_decimal) | None, skip_reason | None, detected_format).
+        """
+        pct_dec = validate_jitter_fraction(pct, label=col)
+        parsed, skip_reason = parse_numeric(raw, number_format=self.config.number_format)
+        if parsed is None:
+            return raw, None, skip_reason, "neutral"
+        if pct_dec == 0:
+            return raw, None, None, parsed.detected_format
+
+        unit = self._digest_unit_decimal(f"jitter:{table_name}:{col}", f"{row_idx}:{raw}")
+        with localcontext() as ctx:
+            est_digits = max(0, abs(parsed.value.adjusted()) + 1) if parsed.value != 0 else 1
+            ctx.prec = max(60, est_digits + parsed.decimals + 30)
+            factor = Decimal("1") + (unit * pct_dec)
+            new_val = parsed.value * factor
+
+        formatted = format_numeric(new_val, parsed, rounding=DEFAULT_ROUNDING)
+        if self.config.number_format == "auto":
+            reparse_mode = parsed.detected_format if parsed.detected_format != "neutral" else "dot"
+        else:
+            reparse_mode = self.config.number_format
+        written_parsed, _ = parse_numeric(formatted, number_format=reparse_mode)
+        written_val = written_parsed.value if written_parsed is not None else new_val
+        return formatted, (parsed.value, written_val), None, parsed.detected_format
+
+    def jitter_value_decimal(
+        self,
+        table_name: str,
+        row_idx: int,
+        col: str,
+        raw: str,
+        pct: Union[int, float, Decimal],
+    ) -> Tuple[str, Optional[Tuple[Decimal, Decimal]]]:
+        """
+        Apply deterministic Decimal jitter to a single cell and return exact Decimal values.
+        Safe for values beyond IEEE-754 float64 range without precision loss or overflow.
+        """
+        formatted, pair, _, _ = self._jitter_cell(table_name, row_idx, col, raw, pct)
+        return formatted, pair
+
+    def jitter_value(
+        self,
+        table_name: str,
+        row_idx: int,
+        col: str,
+        raw: str,
+        pct: float,
+    ) -> Tuple[str, Optional[Tuple[float, float]]]:
+        """
+        Apply deterministic Decimal jitter to a single cell.
+        Preserves backward-compatible return signature (formatted_str, (orig_float, written_float) | None).
+        Raises OverflowError rather than silently returning Infinity when a finite Decimal
+        cannot be represented as a finite IEEE-754 float64; use jitter_value_decimal() instead.
+        """
+        formatted, pair, _, _ = self._jitter_cell(table_name, row_idx, col, raw, pct)
+        if pair is None:
+            return formatted, None
+        orig_dec, written_dec = pair
+        try:
+            orig_f = float(orig_dec)
+            written_f = float(written_dec)
+        except OverflowError as exc:
+            raise OverflowError(
+                "Finite Decimal value exceeds IEEE-754 float64 range and cannot be returned as a float "
+                "by jitter_value(); use jitter_value_decimal() or process_tables() instead."
+            ) from exc
+        if not (math.isfinite(orig_f) and math.isfinite(written_f)):
+            raise OverflowError(
+                "Finite Decimal value exceeds IEEE-754 float64 range and cannot be returned as a float "
+                "by jitter_value(); use jitter_value_decimal() or process_tables() instead."
+            )
+        return formatted, (orig_f, written_f)
 
     def shift_date(self, value: str, entity_seed: str, max_days: int) -> str:
         s = value.strip()
@@ -482,7 +599,10 @@ class MaskingEngine:
         # Pass 1: Pseudonymize all structured PII/key columns first so entity map is complete
         # before free-text columns are scrubbed in Pass 2.
         masked_tables: List[TableData] = []
-        jitter_stats: Dict[Tuple[str, str], List[Tuple[float, float]]] = {}
+        jitter_stats: Dict[Tuple[str, str], List[Tuple[Decimal, Decimal]]] = {}
+        jitter_skips: Dict[Tuple[str, str], List[Tuple[int, str]]] = {}
+        jitter_formats_seen: Dict[Tuple[str, str], Set[str]] = {}
+        jitter_cols_active: Set[Tuple[str, str]] = set()
 
         for table in tables:
             t_plan = plans[table.name]
@@ -505,10 +625,17 @@ class MaskingEngine:
                         new_row[col] = self.pseudonymize(cat, val, key_namespace=key_ns)
                     elif action == "jitter":
                         pct = self.config.jitter.get(col, self.config.jitter_amounts)
-                        j_val, pair = self.jitter_value(table.name, row_idx, col, val, pct)
+                        jitter_cols_active.add((table.name, col))
+                        j_val, pair, skip_reason, det_fmt = self._jitter_cell(
+                            table.name, row_idx, col, val, pct
+                        )
                         new_row[col] = j_val
                         if pair is not None:
                             jitter_stats.setdefault((table.name, col), []).append(pair)
+                        if det_fmt != "neutral":
+                            jitter_formats_seen.setdefault((table.name, col), set()).add(det_fmt)
+                        if skip_reason is not None:
+                            jitter_skips.setdefault((table.name, col), []).append((row_idx + 1, skip_reason))
                     elif action == "shift_date":
                         new_row[col] = self.shift_date(val, entity_seed, self.config.shift_dates_days)
                     else:
@@ -565,25 +692,91 @@ class MaskingEngine:
                     )
                 )
 
-        # Compute Jitter Summaries
+        # Compute Jitter Summaries using exact Decimal accumulation and overflow/privacy protection
         jitter_summaries: List[JitterSummary] = []
-        for (tname, col), pairs in sorted(jitter_stats.items()):
-            src_sum = sum(p[0] for p in pairs)
-            msk_sum = sum(p[1] for p in pairs)
-            sum_delta = ((msk_sum - src_sum) / src_sum * 100.0) if src_sum != 0 else 0.0
-            max_row_delta = max(
-                (abs(p[1] - p[0]) / abs(p[0]) * 100.0) if p[0] != 0 else 0.0
-                for p in pairs
-            )
+        all_jitter_keys = sorted(set(jitter_stats.keys()) | set(jitter_skips.keys()))
+        for tname, col in all_jitter_keys:
+            pairs = jitter_stats.get((tname, col), [])
+            skips = jitter_skips.get((tname, col), [])
+            seen_fmts = jitter_formats_seen.get((tname, col), set())
+
+            with localcontext() as ctx:
+                max_exp = 1
+                for p0, p1 in pairs:
+                    if p0 != 0:
+                        max_exp = max(max_exp, abs(p0.adjusted()))
+                    if p1 != 0:
+                        max_exp = max(max_exp, abs(p1.adjusted()))
+                ctx.prec = max(60, max_exp + 30)
+                src_sum = sum((p[0] for p in pairs), Decimal("0"))
+                msk_sum = sum((p[1] for p in pairs), Decimal("0"))
+                sum_delta = (
+                    ((msk_sum - src_sum) / src_sum) * Decimal("100")
+                    if src_sum != 0
+                    else Decimal("0")
+                )
+                if pairs:
+                    max_row_delta = max(
+                        (
+                            (abs(p[1] - p[0]) / abs(p[0])) * Decimal("100")
+                            if p[0] != 0
+                            else Decimal("0")
+                        )
+                        for p in pairs
+                    )
+                else:
+                    max_row_delta = Decimal("0")
+
+            src_sum_f, src_sum_dec = _decimal_to_summary_float(src_sum, places=2)
+            msk_sum_f, msk_sum_dec = _decimal_to_summary_float(msk_sum, places=2)
+            sum_delta_f, _ = _decimal_to_summary_float(sum_delta, places=3)
+            max_row_delta_f, _ = _decimal_to_summary_float(max_row_delta, places=3)
+            sum_overflow = (src_sum_f is None) or (msk_sum_f is None)
+
+            col_warnings: List[str] = []
+            if sum_overflow:
+                col_warnings.append(
+                    f"table '{tname}', column '{col}': aggregate Decimal sum exceeds IEEE-754 float64 range; "
+                    f"float summary sum(s) set to null "
+                    f"(exact Decimal sum available in source_sum_decimal/masked_sum_decimal)"
+                )
+            if self.config.number_format == "auto" and len(seen_fmts) > 1:
+                col_warnings.append(
+                    f"table '{tname}', column '{col}': mixed numeric conventions detected "
+                    f"({', '.join(sorted(seen_fmts))}) under number_format='auto'; "
+                    f"unambiguous cells were formatted per-cell and ambiguous values were left unchanged"
+                )
+            if skips:
+                total_skips = len(skips)
+                col_warnings.append(
+                    f"table '{tname}', column '{col}': left {total_skips} non-empty value(s) unchanged "
+                    f"under number_format='{self.config.number_format}' (total skipped: {total_skips})"
+                )
+                for r_num, reason in skips[:MAX_JITTER_WARNINGS_PER_COL]:
+                    col_warnings.append(
+                        f"table '{tname}', column '{col}', row {r_num}: skipped ({reason})"
+                    )
+                if total_skips > MAX_JITTER_WARNINGS_PER_COL:
+                    omitted = total_skips - MAX_JITTER_WARNINGS_PER_COL
+                    col_warnings.append(
+                        f"table '{tname}', column '{col}': {omitted} additional skipped row(s) omitted "
+                        f"(total skipped: {total_skips})"
+                    )
+
             jitter_summaries.append(
                 JitterSummary(
                     table=tname,
                     column=col,
                     count=len(pairs),
-                    source_sum=round(src_sum, 2),
-                    masked_sum=round(msk_sum, 2),
-                    sum_delta_pct=round(sum_delta, 3),
-                    max_row_delta_pct=round(max_row_delta, 3),
+                    source_sum=src_sum_f,
+                    masked_sum=msk_sum_f,
+                    sum_delta_pct=sum_delta_f,
+                    max_row_delta_pct=max_row_delta_f,
+                    skipped_unparsed=len(skips),
+                    warnings=col_warnings,
+                    sum_overflow=sum_overflow,
+                    source_sum_decimal=src_sum_dec if sum_overflow else None,
+                    masked_sum_decimal=msk_sum_dec if sum_overflow else None,
                 )
             )
 
@@ -697,6 +890,7 @@ def verify_no_leaks(
                 shift_dates_days=config.shift_dates_days,
                 style=config.style,
                 preserve_domain=config.preserve_domain,
+                number_format=config.number_format,
             )
         _, plans, _, plan_warnings = build_column_plans(source_tables, effective_cfg)
         warnings.extend(plan_warnings)
