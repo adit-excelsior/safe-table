@@ -11,7 +11,7 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        python-version: ["3.10", "3.11", "3.12"]
+        python-version: ["3.9", "3.10", "3.11", "3.12", "3.13"]
 
     steps:
       - uses: actions/checkout@v4
@@ -21,11 +21,18 @@ jobs:
           python-version: ${{ matrix.python-version }}
       - name: Run unit tests
         run: python -m unittest discover -s tests -v
-      - name: Smoke test CLI (scan, mask, verify, unmask, HTML audit report)
+      - name: Smoke test CLI (CSV + multi-sheet XLSX, scan, mask, verify, unmask, HTML audit report)
         run: |
           python -m safe_table scan examples/
           python -m safe_table mask examples/customers.csv examples/orders.csv examples/support_tickets.csv \
             --keys customer_id --jitter-amounts 0.05 --shift-dates 14 \
             --out /tmp/st_out --vault /tmp/st_vault.json --report /tmp/st_audit.html
-          python -m safe_table verify --source examples/ --masked /tmp/st_out
+          python -m safe_table verify \
+            --source examples/customers.csv examples/orders.csv examples/support_tickets.csv \
+            --masked /tmp/st_out --keys customer_id
           python -m safe_table unmask /tmp/st_out/customers.csv --vault /tmp/st_vault.json --out /tmp/st_restored.csv
+          python -m safe_table mask examples/crm_export.xlsx \
+            --keys customer_id --jitter-amounts 0.05 --shift-dates 14 \
+            --out /tmp/st_xlsx_out --vault /tmp/st_xlsx_vault.json --report /tmp/st_xlsx_audit.html
+          python -m safe_table verify --source examples/crm_export.xlsx --masked /tmp/st_xlsx_out/crm_export.xlsx --keys customer_id
+          python -m safe_table unmask /tmp/st_xlsx_out/crm_export.xlsx --vault /tmp/st_xlsx_vault.json --out /tmp/st_restored.xlsx
