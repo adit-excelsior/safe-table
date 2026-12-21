@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 from typing import Dict, List, Optional
@@ -46,6 +47,24 @@ def _load_all_tables(paths: List[Path], sheets: Optional[List[str]] = None):
     for p in paths:
         tables.extend(load_tables(p, sheets=sheets))
     return tables
+
+
+def _format_checked_cols(col_map: Dict[str, List[str]]) -> str:
+    if not col_map:
+        return "none"
+    return "; ".join(f"{t}: {', '.join(cols)}" for t, cols in col_map.items())
+
+
+def _write_vault_file(vault_path: Path, vault_data: Dict[str, object]) -> None:
+    vault_path.parent.mkdir(parents=True, exist_ok=True)
+    payload = json.dumps(vault_data, indent=2, ensure_ascii=False) + "\n"
+    if os.name == "posix":
+        fd = os.open(str(vault_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(payload)
+        os.chmod(vault_path, 0o600)
+    else:
+        vault_path.write_text(payload, encoding="utf-8")
 
 
 def _cmd_scan(args: argparse.Namespace) -> int:
@@ -119,8 +138,23 @@ def _cmd_mask(args: argparse.Namespace) -> int:
     if args.jitter:
         jitter_map.update(_parse_jitter_args(args.jitter))
 
+    env_salt = os.environ.get("SAFE_TABLE_SALT") or None
+    cfg_salt = cfg_data.get("salt") or None
+    if args.salt:
+        resolved_salt: Optional[str] = args.salt
+    elif env_salt:
+        resolved_salt = env_salt
+    elif cfg_salt:
+        resolved_salt = str(cfg_salt)
+        print(
+            "Warning: Reading 'salt' from --config JSON file. Storing salts in config files risks accidental Git commits; prefer the SAFE_TABLE_SALT environment variable.",
+            file=sys.stderr,
+        )
+    else:
+        resolved_salt = None
+
     config = MaskConfig(
-        salt=args.salt or cfg_data.get("salt"),
+        salt=resolved_salt,
         keys=keys,
         mask_columns=mask_cols,
         keep_columns=keep_cols,
@@ -139,9 +173,7 @@ def _cmd_mask(args: argparse.Namespace) -> int:
     written_files = save_tables(result.masked_tables, out_dir)
 
     if args.vault:
-        vault_path = Path(args.vault)
-        vault_path.parent.mkdir(parents=True, exist_ok=True)
-        vault_path.write_text(json.dumps(result.vault, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        _write_vault_file(Path(args.vault), result.vault)
 
     if args.report:
         rep_path = Path(args.report)
@@ -169,14 +201,37 @@ def _cmd_mask(args: argparse.Namespace) -> int:
                 f"  Jitter {js.table}.{js.column}: sum {js.source_sum:,.2f} -> {js.masked_sum:,.2f} "
                 f"({js.sum_delta_pct:+.3f}%)"
             )
-    leak_status = "PASS (0 leaks)" if result.leak_check.passed else f"FAIL ({len(result.leak_check.leaks_found)} leaks)"
-    print(f"  Leak verification ({result.leak_check.checked_values} raw values checked): {leak_status}")
+
+    lc = result.leak_check
+    if lc.status == "pass":
+        print(
+            f"  Leak check ({lc.checked_values} raw values inspected): PASS "
+            f"(0 verbatim residual matches in inspected columns; not a guarantee of zero PII)"
+        )
+    elif lc.status == "inconclusive":
+        print(
+            f"  WARNING: Leak check is INCONCLUSIVE ({lc.checked_values} raw values inspected). "
+            f"Masking completed, but verification could not confirm full coverage:"
+        )
+        for w in lc.warnings:
+            print(f"    - {w}", file=sys.stderr)
+    else:
+        print(
+            f"  Leak check ({lc.checked_values} raw values inspected): FAIL "
+            f"({len(lc.leaks_found)} residual match(es) detected)"
+        )
+        for w in lc.warnings:
+            print(f"    - Warning: {w}", file=sys.stderr)
+
     if args.vault:
-        print(f"  Reversible vault written to: {args.vault} (keep this file local and gitignored!)")
+        print(
+            f"  Reversible vault written to: {args.vault} "
+            f"(UNENCRYPTED plaintext JSON; keep local, gitignored, and delete when no longer needed)"
+        )
     if args.report:
         print(f"  Audit report written to: {args.report}")
 
-    return 0 if result.leak_check.passed else 1
+    return 1 if lc.status == "fail" else 0
 
 
 def _cmd_unmask(args: argparse.Namespace) -> int:
@@ -211,27 +266,83 @@ def _cmd_unmask(args: argparse.Namespace) -> int:
 
 
 def _cmd_verify(args: argparse.Namespace) -> int:
-    src_paths = discover_table_files([Path(args.source)])
-    msk_paths = discover_table_files([Path(args.masked)])
+    src_inputs = args.source if isinstance(args.source, list) else [args.source]
+    msk_inputs = args.masked if isinstance(args.masked, list) else [args.masked]
+    src_paths = discover_table_files([Path(p) for p in src_inputs])
+    msk_paths = discover_table_files([Path(p) for p in msk_inputs])
     if not src_paths or not msk_paths:
         print("Error: both --source and --masked must point to valid file(s) or directories.", file=sys.stderr)
         return 2
-    src_tables = _load_all_tables(src_paths)
-    msk_tables = _load_all_tables(msk_paths)
-    res = verify_no_leaks(src_tables, msk_tables)
-    if res.passed:
-        print(f"PASS: 0 raw PII values leaked across {len(msk_tables)} masked table/sheet(s) ({res.checked_values} values checked).")
+
+    cfg_data: Dict[str, object] = {}
+    if args.config:
+        cfg_data = json.loads(Path(args.config).read_text(encoding="utf-8"))
+
+    selected_sheets = _parse_csv_arg(args.sheets) if args.sheets else (list(cfg_data.get("sheets", [])) or None)
+    src_tables = _load_all_tables(src_paths, sheets=selected_sheets)
+    msk_tables = _load_all_tables(msk_paths, sheets=selected_sheets)
+
+    keys = _parse_csv_arg(args.keys) if args.keys else list(cfg_data.get("keys", []))
+    if not keys and not args.no_auto_keys:
+        keys = infer_shared_keys(src_tables)
+
+    mask_cols = _parse_csv_arg(args.mask) if args.mask else list(cfg_data.get("mask_columns", []))
+    keep_cols = _parse_csv_arg(args.keep) if args.keep else list(cfg_data.get("keep_columns", []))
+    scrub_cols = _parse_csv_arg(args.scrub) if args.scrub else list(cfg_data.get("scrub_columns", []))
+
+    verify_cfg = MaskConfig(
+        keys=keys,
+        mask_columns=mask_cols,
+        keep_columns=keep_cols,
+        scrub_columns=scrub_cols,
+    )
+    res = verify_no_leaks(src_tables, msk_tables, config=verify_cfg, auto_infer_keys=False)
+
+    if res.status == "pass":
+        print(
+            f"PASS: 0 verbatim residual matches found across {res.checked_values} inspected raw value(s) "
+            f"in {len(msk_tables)} masked table/sheet(s)."
+        )
+        print(f"  Inspected structured columns: {_format_checked_cols(res.checked_columns)}")
+        print(f"  Inspected free-text columns : {_format_checked_cols(res.checked_free_text_columns)}")
+        print(
+            "  Scope note: PASS confirms only that no exact raw values from the inspected columns or "
+            "regex-detected free-text tokens appeared verbatim in the masked output; it does not "
+            "guarantee zero PII in unclassified columns or standalone prose."
+        )
         return 0
-    print(f"FAIL: Detected {len(res.leaks_found)} potential raw PII leak(s):", file=sys.stderr)
+
+    if res.status == "inconclusive":
+        print(
+            f"INCONCLUSIVE: Verification could not confirm coverage "
+            f"({res.checked_values} raw value(s) inspected across {len(msk_tables)} masked table/sheet(s)).",
+            file=sys.stderr,
+        )
+        for w in res.warnings:
+            print(f"  - {w}", file=sys.stderr)
+        print(
+            "  Hint: Pass --keys, --mask, --scrub, --sheets, or --config matching your mask command "
+            "and ensure all source tables/sheets exist in --masked.",
+            file=sys.stderr,
+        )
+        return 2
+
+    print(
+        f"FAIL: Detected {len(res.leaks_found)} residual raw value match(es) across "
+        f"{res.checked_values} inspected raw value(s):",
+        file=sys.stderr,
+    )
     for leak in res.leaks_found:
         print(f"  - {leak['table']} row {leak['row']} col '{leak['column']}': {leak['detail']}", file=sys.stderr)
+    for w in res.warnings:
+        print(f"  - Warning: {w}", file=sys.stderr)
     return 1
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="safe-table",
-        description="Zero-dependency, join-preserving dataset anonymizer for data analysts and LLM workflows.",
+        description="Zero-dependency, offline, join-preserving dataset pseudonymizer for data analysts and LLM workflows.",
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -244,7 +355,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_scan.add_argument("--fail-on-pii", action="store_true", help="Exit with code 1 if PII is detected (for CI gates)")
     p_scan.set_defaults(func=_cmd_scan)
 
-    p_mask = sub.add_parser("mask", help="Anonymize one or more related tables/workbooks while preserving joins")
+    p_mask = sub.add_parser("mask", help="Pseudonymize one or more related tables/workbooks while preserving joins")
     p_mask.add_argument("files", nargs="+", help="Files or directories to mask")
     p_mask.add_argument("--out", required=True, help="Output directory for masked tables/workbooks")
     p_mask.add_argument("--keys", default="", help="Comma-separated join keys to pseudonymize consistently across tables/sheets")
@@ -258,8 +369,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_mask.add_argument("--shift-dates", type=int, default=None, help="Deterministically shift ISO date columns by +/-N days per entity")
     p_mask.add_argument("--style", choices=["realistic", "token"], default=None, help="Pseudonym style (default: realistic)")
     p_mask.add_argument("--preserve-domain", action="store_true", help="Keep original email domains when masking emails")
-    p_mask.add_argument("--salt", default=None, help="Explicit HMAC salt for reproducible runs across sessions")
-    p_mask.add_argument("--vault", default=None, help="Write local reversible mapping JSON file (for unmask)")
+    p_mask.add_argument("--salt", default=None, help="Explicit HMAC salt (or set SAFE_TABLE_SALT env var to avoid shell history)")
+    p_mask.add_argument("--vault", default=None, help="Write local reversible mapping as UNENCRYPTED plaintext JSON (for unmask)")
     p_mask.add_argument("--report", default=None, help="Write audit report (.html, .md, or .json)")
     p_mask.add_argument("--config", default=None, help="Optional JSON policy file")
     p_mask.set_defaults(func=_cmd_mask)
@@ -272,9 +383,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_unmask.add_argument("--sheets", default="", help="Optional comma-separated worksheet names for .xlsx files")
     p_unmask.set_defaults(func=_cmd_unmask)
 
-    p_verify = sub.add_parser("verify", help="Verify masked output files contain zero raw PII from source files")
-    p_verify.add_argument("--source", required=True, help="Source file or directory")
-    p_verify.add_argument("--masked", required=True, help="Masked file or directory")
+    p_verify = sub.add_parser("verify", help="Verify masked outputs contain no verbatim residual matches from inspected source columns")
+    p_verify.add_argument("--source", nargs="+", required=True, help="Source file(s) or directory")
+    p_verify.add_argument("--masked", nargs="+", required=True, help="Masked file(s) or directory")
+    p_verify.add_argument("--keys", default="", help="Comma-separated join key columns to include in verification")
+    p_verify.add_argument("--no-auto-keys", action="store_true", help="Disable automatic inference of shared join keys")
+    p_verify.add_argument("--mask", default="", help="Extra comma-separated columns that were force-pseudonymized")
+    p_verify.add_argument("--keep", default="", help="Comma-separated columns intentionally kept untouched")
+    p_verify.add_argument("--scrub", default="", help="Extra free-text columns to include in verification")
+    p_verify.add_argument("--sheets", default="", help="Comma-separated worksheet names to verify for .xlsx files")
+    p_verify.add_argument("--config", default=None, help="Optional JSON policy file matching your mask run")
     p_verify.set_defaults(func=_cmd_verify)
 
     return parser

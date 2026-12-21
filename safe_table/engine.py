@@ -23,10 +23,11 @@ from .detector import (
     SSN_RE,
     ColumnFinding,
     TableScan,
+    detect_pii_in_text,
     luhn_valid,
     scan_table,
 )
-from .io_utils import TableData
+from .io_utils import TableData, infer_shared_keys
 
 FIRST_NAMES = [
     "Aarav", "Maya", "Liam", "Nora", "Zain", "Elena", "Rohan", "Clara",
@@ -113,6 +114,10 @@ class LeakCheckResult:
     passed: bool
     checked_values: int
     leaks_found: List[Dict[str, str]]
+    status: str = "pass"  # "pass" | "fail" | "inconclusive"
+    checked_columns: Dict[str, List[str]] = field(default_factory=dict)
+    checked_free_text_columns: Dict[str, List[str]] = field(default_factory=dict)
+    warnings: List[str] = field(default_factory=list)
 
 
 @dataclass
@@ -166,8 +171,98 @@ def _format_numeric(val: float, prefix: str, decimals: int, has_commas: bool) ->
     return formatted
 
 
+def build_column_plans(
+    tables: List[TableData],
+    config: MaskConfig,
+) -> Tuple[
+    List[TableScan],
+    Dict[str, Dict[str, Tuple[str, str]]],
+    Dict[str, Dict[str, str]],
+    List[str],
+]:
+    """
+    Classify every column across input tables using identical rules for both
+    masking and verification. Also returns warnings when any explicitly
+    configured sensitive/free-text column was skipped (missing or overridden).
+    """
+    keep_set = set(config.keep_columns)
+    key_set = set(config.keys)
+    force_mask = set(config.mask_columns)
+    force_scrub = set(config.scrub_columns)
+
+    scans: List[TableScan] = [scan_table(t, explicit_keys=config.keys) for t in tables]
+    plans: Dict[str, Dict[str, Tuple[str, str]]] = {}
+    column_actions_summary: Dict[str, Dict[str, str]] = {}
+
+    for table, scan in zip(tables, scans):
+        finding_by_col: Dict[str, ColumnFinding] = {f.column: f for f in scan.findings}
+        t_plan: Dict[str, Tuple[str, str]] = {}
+        t_summary: Dict[str, str] = {}
+
+        for col in table.columns:
+            if col in keep_set:
+                t_plan[col] = ("keep", "explicit_keep")
+                t_summary[col] = "keep"
+                continue
+            if col in key_set:
+                t_plan[col] = ("pseudonymize", "key")
+                t_summary[col] = "pseudonymize:key"
+                continue
+            if col in force_scrub:
+                t_plan[col] = ("scrub_text", "free_text")
+                t_summary[col] = "scrub_text:free_text"
+                continue
+            if col in force_mask:
+                cat = finding_by_col[col].category if col in finding_by_col else "generic"
+                t_plan[col] = ("pseudonymize", cat)
+                t_summary[col] = f"pseudonymize:{cat}"
+                continue
+            if col in config.jitter:
+                t_plan[col] = ("jitter", "amount")
+                t_summary[col] = f"jitter:{config.jitter[col]:.2%}"
+                continue
+
+            f = finding_by_col.get(col)
+            if f is None:
+                t_plan[col] = ("keep", "safe")
+                t_summary[col] = "keep"
+            elif f.category in PII_CATEGORIES:
+                t_plan[col] = ("pseudonymize", f.category)
+                t_summary[col] = f"pseudonymize:{f.category}"
+            elif f.category == "free_text":
+                t_plan[col] = ("scrub_text", "free_text")
+                t_summary[col] = "scrub_text:free_text"
+            elif f.category == "amount" and config.jitter_amounts > 0:
+                t_plan[col] = ("jitter", "amount")
+                t_summary[col] = f"jitter:{config.jitter_amounts:.2%}"
+            elif f.category == "date" and config.shift_dates_days != 0:
+                t_plan[col] = ("shift_date", "date")
+                t_summary[col] = f"shift_date:+/-{abs(config.shift_dates_days)}d"
+            else:
+                t_plan[col] = ("keep", f.category)
+                t_summary[col] = "keep"
+
+        plans[table.name] = t_plan
+        column_actions_summary[table.name] = t_summary
+
+    warnings: List[str] = []
+    all_source_cols = {c for t in tables for c in t.columns}
+    configured_sensitive = sorted(key_set | force_mask | force_scrub)
+    for col in configured_sensitive:
+        if col not in all_source_cols:
+            warnings.append(
+                f"Configured sensitive/free-text column '{col}' was not found in any source table and was skipped."
+            )
+        elif col in keep_set:
+            warnings.append(
+                f"Configured sensitive/free-text column '{col}' was overridden by keep_columns and was skipped."
+            )
+
+    return scans, plans, column_actions_summary, warnings
+
+
 class MaskingEngine:
-    """Deterministic multi-table anonymization engine."""
+    """Deterministic multi-table pseudonymization engine."""
 
     def __init__(self, config: MaskConfig):
         self.config = config
@@ -372,67 +467,7 @@ class MaskingEngine:
         return out
 
     def process_tables(self, tables: List[TableData]) -> MaskResult:
-        keep_set = set(self.config.keep_columns)
-        key_set = set(self.config.keys)
-        force_mask = set(self.config.mask_columns)
-        force_scrub = set(self.config.scrub_columns)
-
-        scans: List[TableScan] = [scan_table(t, explicit_keys=self.config.keys) for t in tables]
-
-        # Build per-table column plan: col -> (action, category)
-        plans: Dict[str, Dict[str, Tuple[str, str]]] = {}
-        column_actions_summary: Dict[str, Dict[str, str]] = {}
-
-        for table, scan in zip(tables, scans):
-            finding_by_col: Dict[str, ColumnFinding] = {f.column: f for f in scan.findings}
-            t_plan: Dict[str, Tuple[str, str]] = {}
-            t_summary: Dict[str, str] = {}
-
-            for col in table.columns:
-                if col in keep_set:
-                    t_plan[col] = ("keep", "explicit_keep")
-                    t_summary[col] = "keep"
-                    continue
-                if col in key_set:
-                    t_plan[col] = ("pseudonymize", "key")
-                    t_summary[col] = "pseudonymize:key"
-                    continue
-                if col in force_scrub:
-                    t_plan[col] = ("scrub_text", "free_text")
-                    t_summary[col] = "scrub_text:free_text"
-                    continue
-                if col in force_mask:
-                    cat = finding_by_col[col].category if col in finding_by_col else "generic"
-                    t_plan[col] = ("pseudonymize", cat)
-                    t_summary[col] = f"pseudonymize:{cat}"
-                    continue
-                if col in self.config.jitter:
-                    t_plan[col] = ("jitter", "amount")
-                    t_summary[col] = f"jitter:{self.config.jitter[col]:.2%}"
-                    continue
-
-                f = finding_by_col.get(col)
-                if f is None:
-                    t_plan[col] = ("keep", "safe")
-                    t_summary[col] = "keep"
-                elif f.category in PII_CATEGORIES:
-                    t_plan[col] = ("pseudonymize", f.category)
-                    t_summary[col] = f"pseudonymize:{f.category}"
-                elif f.category == "free_text":
-                    t_plan[col] = ("scrub_text", "free_text")
-                    t_summary[col] = "scrub_text:free_text"
-                elif f.category == "amount" and self.config.jitter_amounts > 0:
-                    t_plan[col] = ("jitter", "amount")
-                    t_summary[col] = f"jitter:{self.config.jitter_amounts:.2%}"
-                elif f.category == "date" and self.config.shift_dates_days != 0:
-                    t_plan[col] = ("shift_date", "date")
-                    t_summary[col] = f"shift_date:+/-{abs(self.config.shift_dates_days)}d"
-                else:
-                    t_plan[col] = ("keep", f.category)
-                    t_summary[col] = "keep"
-
-            plans[table.name] = t_plan
-            column_actions_summary[table.name] = t_summary
+        scans, plans, column_actions_summary, plan_warnings = build_column_plans(tables, self.config)
 
         # Pre-collect all raw values slated for pseudonymization so synthetic outputs never collide with raw data
         for table in tables:
@@ -552,8 +587,15 @@ class MaskingEngine:
                 )
             )
 
-        # Verify zero leaked raw PII values in masked outputs
-        leak_check = verify_no_leaks(tables, masked_tables, plans)
+        # Verify no verbatim residual matches from inspected columns remain in masked outputs
+        leak_check = verify_no_leaks(
+            tables,
+            masked_tables,
+            plans=plans,
+            config=self.config,
+            auto_infer_keys=False,
+            extra_warnings=plan_warnings,
+        )
 
         salt_fp = hashlib.sha256(self.salt_bytes).hexdigest()[:12]
         vault = {
@@ -575,34 +617,174 @@ class MaskingEngine:
         )
 
 
+def _match_source_to_masked_tables(
+    source_tables: List[TableData],
+    masked_tables: List[TableData],
+) -> Tuple[Dict[str, TableData], List[str]]:
+    """
+    Match each source table/sheet to its corresponding masked table/sheet.
+    Supports exact name matching, renamed single-workbook sheet matching, and
+    renamed single-file matching. Returns (matched_map, missing_names).
+    """
+    masked_by_name = {m.name: m for m in masked_tables}
+    matched: Dict[str, TableData] = {}
+    missing: List[str] = []
+
+    src_workbooks = {t.workbook_name for t in source_tables if t.workbook_name}
+    msk_workbooks = {t.workbook_name for t in masked_tables if t.workbook_name}
+    single_wb_rename = (
+        len(src_workbooks) == 1
+        and len(msk_workbooks) == 1
+        and all(t.sheet_name is not None for t in source_tables)
+        and all(t.sheet_name is not None for t in masked_tables)
+    )
+    masked_by_sheet = {m.sheet_name: m for m in masked_tables if m.sheet_name is not None}
+
+    single_file_rename = (
+        len(source_tables) == 1
+        and len(masked_tables) == 1
+        and source_tables[0].sheet_name is None
+        and masked_tables[0].sheet_name is None
+    )
+
+    for s_t in source_tables:
+        if s_t.name in masked_by_name:
+            matched[s_t.name] = masked_by_name[s_t.name]
+        elif single_wb_rename and s_t.sheet_name in masked_by_sheet:
+            matched[s_t.name] = masked_by_sheet[s_t.sheet_name]
+        elif single_file_rename:
+            matched[s_t.name] = masked_tables[0]
+        else:
+            missing.append(s_t.name)
+
+    return matched, missing
+
+
 def verify_no_leaks(
     source_tables: List[TableData],
     masked_tables: List[TableData],
     plans: Optional[Dict[str, Dict[str, Tuple[str, str]]]] = None,
+    config: Optional[MaskConfig] = None,
+    auto_infer_keys: bool = True,
+    extra_warnings: Optional[List[str]] = None,
 ) -> LeakCheckResult:
-    """Confirm no raw pseudonymized values appear anywhere in masked outputs."""
-    sensitive_raw: Set[str] = set()
-    for s_t in source_tables:
-        t_plan = plans.get(s_t.name, {}) if plans else {}
-        if plans is None:
-            scan = scan_table(s_t)
-            target_cols = {f.column for f in scan.findings if f.category in PII_CATEGORIES}
+    """
+    Check that exact raw values from inspected structured sensitive columns and
+    regex-detected free-text tokens do not appear verbatim in masked outputs.
+
+    Fail-closed design: never returns status="pass" (passed=True) when zero
+    sensitive values were checked, when no relevant sensitive/free-text columns
+    were evaluated, when a source table/sheet is missing from masked_tables, or
+    when a configured sensitive/free-text column was skipped.
+    """
+    warnings: List[str] = list(extra_warnings or [])
+
+    if plans is None:
+        if config is None:
+            inferred_keys = infer_shared_keys(source_tables) if auto_infer_keys else []
+            effective_cfg = MaskConfig(keys=inferred_keys)
         else:
-            target_cols = {c for c, (act, _) in t_plan.items() if act == "pseudonymize"}
+            keys = list(config.keys)
+            if not keys and auto_infer_keys:
+                keys = infer_shared_keys(source_tables)
+            effective_cfg = MaskConfig(
+                keys=keys,
+                mask_columns=list(config.mask_columns),
+                keep_columns=list(config.keep_columns),
+                scrub_columns=list(config.scrub_columns),
+                jitter=dict(config.jitter),
+                jitter_amounts=config.jitter_amounts,
+                shift_dates_days=config.shift_dates_days,
+                style=config.style,
+                preserve_domain=config.preserve_domain,
+            )
+        _, plans, _, plan_warnings = build_column_plans(source_tables, effective_cfg)
+        warnings.extend(plan_warnings)
+    else:
+        if config is not None:
+            all_source_cols = {c for t in source_tables for c in t.columns}
+            configured_sensitive = sorted(
+                set(config.keys) | set(config.mask_columns) | set(config.scrub_columns)
+            )
+            for col in configured_sensitive:
+                if col not in all_source_cols:
+                    msg = f"Configured sensitive/free-text column '{col}' was not found in any source table and was skipped."
+                    if msg not in warnings:
+                        warnings.append(msg)
+                else:
+                    checked_anywhere = any(
+                        plans.get(t.name, {}).get(col, ("keep", ""))[0] in {"pseudonymize", "scrub_text"}
+                        for t in source_tables
+                        if col in t.columns
+                    )
+                    if not checked_anywhere:
+                        msg = f"Configured sensitive/free-text column '{col}' was skipped by the active column plan."
+                        if msg not in warnings:
+                            warnings.append(msg)
+
+    matched_tables, missing_tables = _match_source_to_masked_tables(source_tables, masked_tables)
+    for m_name in missing_tables:
+        warnings.append(
+            f"Source table/sheet '{m_name}' is missing from masked output and could not be verified."
+        )
+
+    sensitive_raw: Set[str] = set()
+    short_raw_by_col: Dict[Tuple[str, str], Set[str]] = {}
+    checked_columns: Dict[str, List[str]] = {}
+    checked_free_text_columns: Dict[str, List[str]] = {}
+
+    for s_t in source_tables:
+        t_plan = plans.get(s_t.name, {})
+        pseudo_cols = [c for c in s_t.columns if t_plan.get(c, ("keep", ""))[0] == "pseudonymize"]
+        scrub_cols = [c for c in s_t.columns if t_plan.get(c, ("keep", ""))[0] == "scrub_text"]
+
+        if pseudo_cols:
+            checked_columns[s_t.name] = pseudo_cols
+        if scrub_cols:
+            checked_free_text_columns[s_t.name] = scrub_cols
+
+        matched_m = matched_tables.get(s_t.name)
+        if matched_m is not None:
+            masked_col_set = set(matched_m.columns)
+            for col in pseudo_cols + scrub_cols:
+                if col not in masked_col_set:
+                    warnings.append(
+                        f"Column '{col}' from source '{s_t.name}' is missing from masked output '{matched_m.name}'."
+                    )
+
         for row in s_t.rows:
-            for col in target_cols:
+            for col in pseudo_cols:
                 v = row.get(col, "").strip()
+                if not v:
+                    continue
                 if len(v) >= 4:
                     sensitive_raw.add(v)
+                else:
+                    short_raw_by_col.setdefault((s_t.name, col), set()).add(v)
 
-    # Pre-compile boundary-aware regexes so random hex suffixes (e.g. CUST-1051DA)
-    # do not false-positive on shorter keys (e.g. CUST-1051).
+            for col in scrub_cols:
+                cell = row.get(col, "")
+                if not cell:
+                    continue
+                for _, token in detect_pii_in_text(cell):
+                    tok = token.strip()
+                    if not tok:
+                        continue
+                    if len(tok) >= 4:
+                        sensitive_raw.add(tok)
+                    else:
+                        short_raw_by_col.setdefault((s_t.name, col), set()).add(tok)
+
+    short_value_count = sum(len(vs) for vs in short_raw_by_col.values())
+    total_checked_values = len(sensitive_raw) + short_value_count
+
     secret_patterns = [
         (s, re.compile(rf"(?<![A-Za-z0-9]){re.escape(s)}(?![A-Za-z0-9])"))
         for s in sensitive_raw
     ]
 
     leaks: List[Dict[str, str]] = []
+
     for m_t in masked_tables:
         for r_idx, row in enumerate(m_t.rows, start=1):
             for col, cell in row.items():
@@ -615,13 +797,67 @@ def verify_no_leaks(
                                 "table": m_t.name,
                                 "row": str(r_idx),
                                 "column": col,
-                                "detail": f"Masked cell still contains raw value of length {len(secret)}",
+                                "detail": f"Masked cell still contains exact raw value of length {len(secret)}",
                             }
                         )
                         if len(leaks) >= 25:
-                            return LeakCheckResult(False, len(sensitive_raw), leaks)
+                            break
+                if len(leaks) >= 25:
+                    break
+            if len(leaks) >= 25:
+                break
+        if len(leaks) >= 25:
+            break
 
-    return LeakCheckResult(len(leaks) == 0, len(sensitive_raw), leaks)
+    if len(leaks) < 25 and short_raw_by_col:
+        for (src_name, col), short_vals in short_raw_by_col.items():
+            m_t = matched_tables.get(src_name)
+            if m_t is None or col not in m_t.columns:
+                continue
+            for r_idx, row in enumerate(m_t.rows, start=1):
+                cell_val = row.get(col, "").strip()
+                if cell_val in short_vals:
+                    leaks.append(
+                        {
+                            "table": m_t.name,
+                            "row": str(r_idx),
+                            "column": col,
+                            "detail": f"Masked cell matches exact short raw value of length {len(cell_val)}",
+                        }
+                    )
+                    if len(leaks) >= 25:
+                        break
+            if len(leaks) >= 25:
+                break
+
+    if not checked_columns and not checked_free_text_columns:
+        warnings.append(
+            "No sensitive or free-text columns were classified for verification."
+        )
+    if total_checked_values == 0:
+        warnings.append(
+            "Zero non-empty raw sensitive values were found to test (note: free-text verification checks structured entities and standard regex patterns, not standalone prose names)."
+        )
+
+    if leaks:
+        status = "fail"
+        passed = False
+    elif warnings:
+        status = "inconclusive"
+        passed = False
+    else:
+        status = "pass"
+        passed = True
+
+    return LeakCheckResult(
+        passed=passed,
+        checked_values=total_checked_values,
+        leaks_found=leaks,
+        status=status,
+        checked_columns=checked_columns,
+        checked_free_text_columns=checked_free_text_columns,
+        warnings=warnings,
+    )
 
 
 def unmask_rows(

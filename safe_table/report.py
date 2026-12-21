@@ -7,6 +7,13 @@ from typing import Any, Dict
 
 from .engine import MaskResult
 
+VERIFICATION_SCOPE_NOTE = (
+    "Verification scope: This leak check verifies only that exact raw values from classified "
+    "sensitive columns and regex-detected free-text tokens do not appear verbatim in masked "
+    "outputs. It does not detect unclassified columns, standalone unstructured prose names, "
+    "or quasi-identifier re-identification risk."
+)
+
 
 def build_audit_dict(result: MaskResult) -> Dict[str, Any]:
     return {
@@ -32,18 +39,39 @@ def render_json_report(result: MaskResult) -> str:
 
 
 def render_markdown_report(result: MaskResult) -> str:
+    lc = result.leak_check
+    if lc.status == "pass":
+        leak_line = f"PASS (0 verbatim residual matches across {lc.checked_values} inspected raw values)"
+    elif lc.status == "inconclusive":
+        leak_line = f"INCONCLUSIVE ({lc.checked_values} raw values inspected; verification could not confirm coverage)"
+    else:
+        leak_line = f"FAIL ({len(lc.leaks_found)} residual match(es) detected across {lc.checked_values} inspected raw values)"
+
     lines = [
-        "# safe-table Anonymization Audit Report",
+        "# safe-table Pseudonymization Audit Report",
         "",
-        f"- **Leak Verification:** {'PASS (0 raw PII leaks across ' + str(result.leak_check.checked_values) + ' checked values)' if result.leak_check.passed else 'FAIL (' + str(len(result.leak_check.leaks_found)) + ' leak(s) detected)'}",
+        f"- **Leak Check:** {leak_line}",
         f"- **Salt Fingerprint:** `{result.salt_fingerprint}`",
         f"- **Vault Mapping Entries:** {len(result.vault.get('reverse_map', {}))}",
         "",
-        "## Column Masking Plan",
+        f"> {VERIFICATION_SCOPE_NOTE}",
         "",
-        "| Table | Rows | Column | Action |",
-        "| :--- | ---: | :--- | :--- |",
     ]
+
+    if lc.warnings:
+        lines.extend(["## Verification Warnings", ""])
+        for w in lc.warnings:
+            lines.append(f"- {w}")
+        lines.append("")
+
+    lines.extend(
+        [
+            "## Column Masking Plan",
+            "",
+            "| Table | Rows | Column | Action |",
+            "| :--- | ---: | :--- | :--- |",
+        ]
+    )
     for t in result.masked_tables:
         actions = result.column_actions.get(t.name, {})
         for col in t.columns:
@@ -53,7 +81,7 @@ def render_markdown_report(result: MaskResult) -> str:
         lines.extend(
             [
                 "",
-                "## Cross-Table Join Integrity Proof",
+                "## Cross-Table Join Integrity",
                 "",
                 "| Join Key | Tables | Source Distinct | Masked Distinct | Source Overlap | Masked Overlap | Status |",
                 "| :--- | :--- | ---: | ---: | ---: | ---: | :--- |",
@@ -88,17 +116,30 @@ def render_markdown_report(result: MaskResult) -> str:
 def render_html_report(result: MaskResult) -> str:
     esc = html.escape
     total_rows = sum(len(t.rows) for t in result.masked_tables)
-    all_joins_ok = all(j.preserved for j in result.join_checks) if result.join_checks else True
-    leak_badge = (
-        '<span class="badge pass">PASS &middot; 0 Leaks</span>'
-        if result.leak_check.passed
-        else f'<span class="badge fail">FAIL &middot; {len(result.leak_check.leaks_found)} Leak(s)</span>'
-    )
-    join_badge = (
-        '<span class="badge pass">100% Preserved</span>'
-        if all_joins_ok
-        else '<span class="badge fail">Mismatch</span>'
-    )
+    lc = result.leak_check
+
+    if lc.status == "pass":
+        leak_badge = '<span class="badge pass">PASS &middot; 0 Residual Matches</span>'
+    elif lc.status == "inconclusive":
+        leak_badge = '<span class="badge warn">INCONCLUSIVE &middot; Unverified</span>'
+    else:
+        leak_badge = f'<span class="badge fail">FAIL &middot; {len(lc.leaks_found)} Match(es)</span>'
+
+    if not result.join_checks:
+        join_badge = '<span class="badge neutral">N/A &middot; No Join Keys</span>'
+    elif all(j.preserved for j in result.join_checks):
+        join_badge = f'<span class="badge pass">Preserved ({len(result.join_checks)} key(s))</span>'
+    else:
+        join_badge = '<span class="badge fail">Mismatch</span>'
+
+    warnings_section = ""
+    if lc.warnings:
+        w_items = "".join(f"<li>{esc(w)}</li>" for w in lc.warnings)
+        warnings_section = f"""
+        <section class="card warn-card">
+          <h2>Verification Warnings</h2>
+          <ul>{w_items}</ul>
+        </section>"""
 
     col_rows_html = []
     for t in result.masked_tables:
@@ -148,7 +189,7 @@ def render_html_report(result: MaskResult) -> str:
             )
         jitter_section = f"""
         <section class="card">
-          <h2>Numeric Distribution Preservation (Jitter)</h2>
+          <h2>Numeric Distribution Drift (Jitter)</h2>
           <table>
             <thead><tr><th>Table</th><th>Column</th><th>Rows</th><th>Source Sum</th><th>Masked Sum</th><th>Sum Delta</th><th>Max Row Delta</th></tr></thead>
             <tbody>{''.join(js_rows)}</tbody>
@@ -160,7 +201,7 @@ def render_html_report(result: MaskResult) -> str:
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>safe-table Audit Report</title>
+<title>safe-table Pseudonymization Audit Report</title>
 <style>
   :root {{
     --bg: #0f172a; --card: #1e293b; --text: #f1f5f9; --muted: #94a3b8;
@@ -170,12 +211,16 @@ def render_html_report(result: MaskResult) -> str:
   .wrap {{ max-width: 1000px; margin: 0 auto; }}
   h1 {{ margin: 0 0 .25rem; font-size: 1.75rem; }}
   h2 {{ margin: 0 0 1rem; font-size: 1.15rem; color: var(--accent); }}
-  .sub {{ color: var(--muted); margin-bottom: 1.5rem; font-size: .95rem; }}
+  .sub {{ color: var(--muted); margin-bottom: 1.25rem; font-size: .95rem; }}
+  .scope-note {{ background: rgba(56,189,248,.08); border: 1px solid rgba(56,189,248,.25); border-radius: 8px; padding: .75rem 1rem; margin-bottom: 1.25rem; font-size: .88rem; color: #cbd5e1; }}
   .grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 1rem; margin-bottom: 1.5rem; }}
   .kpi {{ background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 1rem 1.25rem; }}
   .kpi-label {{ font-size: .8rem; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); }}
   .kpi-val {{ font-size: 1.35rem; font-weight: 700; margin-top: .35rem; }}
   .card {{ background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 1.25rem; margin-bottom: 1.25rem; }}
+  .warn-card {{ border-color: rgba(245,158,11,.5); }}
+  .warn-card h2 {{ color: #fcd34d; }}
+  .warn-card ul {{ margin: 0; padding-left: 1.25rem; color: #fde68a; font-size: .9rem; }}
   table {{ width: 100%; border-collapse: collapse; font-size: .9rem; }}
   th, td {{ text-align: left; padding: .6rem .75rem; border-bottom: 1px solid var(--border); }}
   th {{ color: var(--muted); font-weight: 600; font-size: .8rem; text-transform: uppercase; }}
@@ -183,6 +228,8 @@ def render_html_report(result: MaskResult) -> str:
   .badge {{ display: inline-block; padding: .2rem .6rem; border-radius: 999px; font-size: .78rem; font-weight: 700; }}
   .badge.pass {{ background: rgba(16,185,129,.18); color: #34d399; border: 1px solid rgba(16,185,129,.4); }}
   .badge.fail {{ background: rgba(239,68,68,.18); color: #f87171; border: 1px solid rgba(239,68,68,.4); }}
+  .badge.warn {{ background: rgba(245,158,11,.18); color: #fcd34d; border: 1px solid rgba(245,158,11,.45); }}
+  .badge.neutral {{ background: rgba(148,163,184,.18); color: #cbd5e1; border: 1px solid rgba(148,163,184,.4); }}
   .pill {{ display: inline-block; padding: .15rem .55rem; border-radius: 6px; font-size: .8rem; font-weight: 600; }}
   .pill-mask {{ background: rgba(56,189,248,.16); color: #7dd3fc; }}
   .pill-jitter {{ background: rgba(245,158,11,.16); color: #fcd34d; }}
@@ -192,16 +239,19 @@ def render_html_report(result: MaskResult) -> str:
 </head>
 <body>
 <div class="wrap">
-  <h1>safe-table Anonymization Audit Report</h1>
-  <div class="sub">Salt fingerprint: <code>{esc(result.salt_fingerprint)}</code> &middot; Checked {result.leak_check.checked_values} raw sensitive values</div>
+  <h1>safe-table Pseudonymization Audit Report</h1>
+  <div class="sub">Salt fingerprint: <code>{esc(result.salt_fingerprint)}</code> &middot; Inspected {lc.checked_values} raw sensitive values</div>
+
+  <div class="scope-note">{esc(VERIFICATION_SCOPE_NOTE)}</div>
 
   <div class="grid">
-    <div class="kpi"><div class="kpi-label">Leak Verification</div><div class="kpi-val">{leak_badge}</div></div>
+    <div class="kpi"><div class="kpi-label">Leak Check</div><div class="kpi-val">{leak_badge}</div></div>
     <div class="kpi"><div class="kpi-label">Join Integrity</div><div class="kpi-val">{join_badge}</div></div>
     <div class="kpi"><div class="kpi-label">Tables / Rows</div><div class="kpi-val">{len(result.masked_tables)} / {total_rows}</div></div>
     <div class="kpi"><div class="kpi-label">Vault Entries</div><div class="kpi-val">{len(result.vault.get('reverse_map', {}))}</div></div>
   </div>
 
+  {warnings_section}
   {join_section}
   {jitter_section}
 
@@ -213,7 +263,7 @@ def render_html_report(result: MaskResult) -> str:
     </table>
   </section>
 
-  <footer>Generated offline by <strong>safe-table</strong> &middot; Zero-dependency join-preserving dataset anonymizer</footer>
+  <footer>Generated offline by <strong>safe-table</strong> &middot; Zero-dependency join-preserving dataset pseudonymizer</footer>
 </div>
 </body>
 </html>

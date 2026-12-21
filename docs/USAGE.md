@@ -1,6 +1,6 @@
 # `safe-table` Detailed Usage Guide
 
-This guide walks through every command, flag, policy file option, and real-world analyst workflow in **`safe-table`** - from masking confidential exports for ChatGPT/Claude to verifying zero raw PII leaks for IT/InfoSec review.
+This guide walks through every command, flag, policy file option, and real-world analyst workflow in **`safe-table`** - from pseudonymizing exports for ChatGPT/Claude to running scoped post-masking residual leak checks.
 
 ---
 
@@ -48,9 +48,9 @@ You can also run it directly without installing via `python -m safe_table ...` f
 When you pass multiple linked files (e.g., `customers.csv`, `orders.csv`, `support_tickets.csv`) into `safe-table mask`:
 
 1. **Detection (`scan`):** Inspects both column headers and cell values to classify direct PII (`email`, `phone`, `ip_address`, `ssn`, `credit_card`), entity PII (`person_name`, `company`, `address`), financial metrics (`amount`), ISO dates (`date`), and unstructured text containing embedded PII (`free_text`).
-2. **Pass 1  -  Structured Masking:** Uses salted **HMAC-SHA256** across all files simultaneously so any shared join key (`customer_id`) maps to the exact same pseudonym everywhere. Every `JOIN`, `GROUP BY`, and `COUNT(DISTINCT)` remains 100% identical.
+2. **Pass 1 - Structured Masking:** Uses salted **HMAC-SHA256** across all input files within a run so identically named, consistently formatted join keys (such as `customer_id`) map to the same pseudonym everywhere.
 3. **Pass 2  -  Cross-Table Free-Text Scrubbing:** Scans free-text columns (like `agent_notes`) using the complete entity map built in Pass 1 plus PII regexes - replacing `"Ananya Sharma"`, her email, phone, IP, and `"CUST-1001"` with the **exact same pseudonyms** used in `customers.csv`.
-4. **Verification & Vault:** Automatically verifies that zero raw pseudonymized values remain anywhere in the output tables, optionally saves a local `.vault.json` for `unmask`, and generates an HTML/Markdown/JSON audit report.
+4. **Scoped Leak Check & Vault:** Automatically checks that no exact raw values from inspected structured columns or regex-detected source free-text tokens appear verbatim in masked outputs, optionally saves a local unencrypted `.vault.json` for `unmask`, and generates an HTML/Markdown/JSON audit report.
 
 ---
 
@@ -83,16 +83,21 @@ Or use the reusable policy file bundled in `examples/policy.json`:
 safe-table mask examples/   --config examples/policy.json   --out masked/   --vault .safe-table-vault.json   --report audit_report.html
 ```
 
-### Step 3: Independently verify zero raw PII leaked
+### Step 3: Run standalone post-masking verification
+
+Pass the same `--config` (or `--keys`/`--mask`/`--scrub`) used during `mask` so all intended columns are verified:
 
 ```bash
-safe-table verify --source examples/ --masked masked/
+safe-table verify --source examples/ --masked masked/ --config examples/policy.json
 ```
 
 Expected output:
 
 ```text
-PASS: 0 raw PII values leaked across 3 masked table(s) (275 values checked).
+PASS: 0 verbatim residual matches found across 330 inspected raw value(s) in 6 masked table/sheet(s).
+  Inspected structured columns: ...
+  Inspected free-text columns : ...
+  Scope note: PASS confirms only that no exact raw values from the inspected columns or regex-detected free-text tokens appeared verbatim in the masked output; it does not guarantee zero PII in unclassified columns or standalone prose.
 ```
 
 Open `audit_report.html` in your browser to inspect join overlap counts, aggregate revenue drift, and per-column actions - or attach it to your IT/InfoSec approval ticket.
@@ -138,7 +143,7 @@ safe-table scan <files_or_dirs...> [options]
 
 ### `safe-table mask`
 
-Anonymizes one or more tables simultaneously while preserving cross-table joins.
+Pseudonymizes (masks) one or more related tables or workbooks simultaneously while preserving joins on identically named, normalized key columns within a run.
 
 ```bash
 safe-table mask <files_or_dirs...> --out <dir> [options]
@@ -156,10 +161,10 @@ safe-table mask <files_or_dirs...> --out <dir> [options]
 | `--jitter COL:FRAC` |  -  | Apply bounded deterministic noise to specific numeric columns (e.g., `--jitter annual_revenue:0.05 --jitter amount_usd:0.08`). Can be repeated or comma-separated |
 | `--jitter-amounts FRAC` | `0.0` | Auto-jitter all detected financial/metric columns by `±FRAC` (e.g., `0.05` for `±5%`) |
 | `--shift-dates DAYS` | `0` | Deterministically shift ISO dates (`YYYY-MM-DD` / timestamps) by `±DAYS` using a consistent per-entity offset so inter-event intervals remain exact |
-| `--style realistic \| token` | `realistic` | `realistic` generates fictional names/companies/streets; `token` emits strict tokens (`PERSON_A1B2C3D4`, `ORG_...`, `ADDR_...`) |
+| `--style realistic \| token` | `realistic` | `realistic` generates fictional names/companies/streets; `token` emits compact tokens (`PERSON_A1B2C3D4`, `ORG_...`, `ADDR_...`) which reduce realistic-pool collisions but do not guarantee collision-free or order-independent mappings |
 | `--preserve-domain` | `false` | Retain original email domains (`user_1a2b3c4d@company.com`) instead of `@example.invalid` |
-| `--salt STRING` | random 128-bit | Fixed HMAC salt for reproducible pseudonyms across separate runs (store in an environment variable, never hardcode in public repos) |
-| `--vault FILE` | none | Write local reverse-mapping JSON (`masked -> original`) for use with `unmask` |
+| `--salt STRING` | random 128-bit | Explicit HMAC salt. Precedence: `--salt` > `SAFE_TABLE_SALT` environment variable > `--config` `"salt"` (emits warning) > random 128-bit salt. Prefer `SAFE_TABLE_SALT` over CLI flags or config files |
+| `--vault FILE` | none | Write local reverse-mapping as **unencrypted plaintext JSON** (`0o600` on POSIX, not encryption at rest) for use with `unmask` |
 | `--report FILE` | none | Write audit proof report; extension selects format: `.html`, `.md`, or `.json` |
 | `--config FILE` | none | Load default options from a JSON policy file (CLI flags override policy values) |
 
@@ -167,13 +172,32 @@ safe-table mask <files_or_dirs...> --out <dir> [options]
 
 ### `safe-table verify`
 
-Independently checks masked outputs against source files to confirm zero raw PII values appear anywhere in any cell.
+Checks masked outputs against source files to confirm that no exact raw values from inspected structured columns or regex-detected source free-text tokens appear verbatim in the masked output. Verification is **fail-closed**: it never returns `PASS` when zero raw values were checked, when no sensitive/free-text columns were classified, when a source table or worksheet is missing from `--masked`, or when a configured sensitive/free-text column was skipped.
 
 ```bash
-safe-table verify --source <file_or_dir> --masked <file_or_dir>
+safe-table verify --source <file_or_dir...> --masked <file_or_dir...> [options]
 ```
 
-Exits with code `0` (`PASS`) if zero leaks are found, or `1` (`FAIL`) with exact table, row, and column locations if any raw value leaked.
+| Flag | Default | Description |
+| :--- | :--- | :--- |
+| `--source PATH...` *(required)* | - | One or more source files or directories |
+| `--masked PATH...` *(required)* | - | One or more masked files or directories |
+| `--keys COL1,COL2` | auto-inferred | Join key columns to include in verification |
+| `--no-auto-keys` | `false` | Disable automatic inference of shared join keys |
+| `--mask COL1,COL2` | - | Extra columns that were force-pseudonymized |
+| `--keep COL1,COL2` | - | Columns intentionally kept untouched |
+| `--scrub COL1,COL2` | - | Extra free-text columns to include in verification |
+| `--sheets TAB1,TAB2` | all sheets | Restrict verification to specific worksheets in `.xlsx` workbooks |
+| `--config FILE` | none | Policy JSON file matching your `mask` run |
+
+#### Exit Codes: Successful Masking vs. Successful Verification
+
+`safe-table` separates **masking completion** from **verification coverage**:
+
+| Command | Exit `0` | Exit `1` | Exit `2` |
+| :--- | :--- | :--- | :--- |
+| **`safe-table mask`** | Masking completed with `PASS` **or** `INCONCLUSIVE` (for example, numeric-only `--jitter` with no PII columns; prints a prominent `WARNING: Leak check is INCONCLUSIVE` and never prints `PASS`) | Actual residual raw value leak(s) detected in masked output | Input/argument error |
+| **`safe-table verify`** | Scoped `PASS`: at least one sensitive value inspected, all source tables/sheets and configured columns covered, and 0 residual exact matches found | Actual residual raw value leak(s) detected | `INCONCLUSIVE` (incomplete coverage, 0 values checked, missing table/sheet, or skipped configured column) or input/argument error |
 
 ---
 
@@ -209,11 +233,11 @@ safe-table unmask <masked_file> --vault <vault.json> --out <restored_file> [--co
 # Scan all tabs in an Excel workbook
 safe-table scan examples/crm_export.xlsx
 
-# Anonymize all tabs while preserving joins and date deltas
+# Pseudonymize all tabs while preserving joins and date deltas
 safe-table mask examples/crm_export.xlsx --keys customer_id --jitter-amounts 0.05 --shift-dates 14 --out masked_xlsx/ --vault .safe-table-vault.json --report audit_report.html
 
-# Verify zero raw PII leaked in any sheet
-safe-table verify --source examples/crm_export.xlsx --masked masked_xlsx/crm_export.xlsx
+# Run scoped post-masking verification across all sheets
+safe-table verify --source examples/crm_export.xlsx --masked masked_xlsx/crm_export.xlsx --keys customer_id
 
 # Unmask a multi-sheet Excel output locally
 safe-table unmask masked_xlsx/crm_export.xlsx --vault .safe-table-vault.json --out restored_crm_export.xlsx
@@ -286,7 +310,7 @@ config = MaskConfig(
 )
 
 result = MaskingEngine(config).process_tables(tables)
-assert result.leak_check.passed
+assert result.leak_check.status == "pass"
 assert all(j.preserved for j in result.join_checks)
 
 Path("audit_report.html").write_text(render_html_report(result), encoding="utf-8")
@@ -307,7 +331,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: adit-excelsior/safe-table@v0.1.0
+      - uses: adit-excelsior/safe-table@v0.2.1
         with:
           path: "data/"
           fail-on-pii: "true"
@@ -317,10 +341,12 @@ jobs:
 
 ## 9. Security & Vault Hygiene Checklist
 
-* **Never upload `.safe-table-vault.json`** to any LLM, email, Slack channel, or external vendor - it contains the exact reverse mapping back to real PII.
+* **Understand the vault vs. the HMAC salt:**
+  * The **vault** (`.safe-table-vault.json`) is an **unencrypted plaintext JSON** lookup table that directly reverses every stored pseudonym. On POSIX systems it is written with `0o600` permissions (local OS access control, not encryption at rest; Windows permissions are not changed). Never upload it, sync it to cloud storage, or commit it to Git, and delete it once unmasking is complete. Vault encryption is planned for `0.5.0`.
+  * The **HMAC salt** (`SAFE_TABLE_SALT` / `--salt`) cannot algebraically reverse arbitrary pseudonyms because HMAC-SHA256 is one-way, but a leaked salt enables offline dictionary/brute-force guessing against low-entropy values (SSNs, phones, sequential IDs) and cross-dataset linking.
+* **Prefer `SAFE_TABLE_SALT` over CLI flags or config files:** Set `export SAFE_TABLE_SALT="..."` (or `$env:SAFE_TABLE_SALT="..."` in PowerShell) instead of passing `--salt` on the command line or putting `"salt"` in `policy.json` (which emits a warning).
 * **Keep vault files gitignored:** `safe-table`'s `.gitignore` blocks `*.vault.json`, `.safe-table-vault.json`, and `masked/` by default.
-* **Use fresh random salts for one-off shares:** Only pass `--salt` when you intentionally need two separate batches (e.g., January and February exports) to join cleanly against each other. Never commit your `--salt` value to Git.
-* **Always inspect `scan` output once per schema:** Automated header/regex detection catches standard PII reliably, but custom internal identifiers (like `rep_alias` or `internal_code`) should be added to `--mask` or `policy.json`.
+* **Always inspect `scan` output and declare explicit policies:** Automated detection inspects snake_case headers and up to the first 500 rows per table. Declare custom identifiers (`rep_alias`, `internal_code`), join keys, and free-text columns explicitly in `policy.json`, and always pass `--config policy.json` to `safe-table verify` as well.
 
 ---
 
@@ -333,7 +359,7 @@ jobs:
 `unmask` restores pseudonymized entities (IDs, names, emails, companies, phones, IPs). Numeric jitter (`--jitter`) and date shifts (`--shift-dates`) are intentionally one-way privacy perturbations.
 
 **Q: Can I mask two batches on different days and still join them together?**  
-Yes - pass the same secret `--salt` (for example via an environment variable: `--salt "$SAFE_TABLE_SALT"`) on both runs. Identical input keys will produce identical pseudonyms across both runs.
+For small/low-collision batches, set the same `SAFE_TABLE_SALT` environment variable on both runs. Note that in `0.2.1`, collision retries still depend on row encounter order and batch inputs, so cross-run determinism can drift when collisions occur (using `--style token` reduces realistic-pool collisions compared to small word lists, though full order-independent cross-run determinism is planned for `0.4.0`).
 
 **Q: Does `safe-table` make any network requests or send data to an API?**  
 Never. It uses only Python's standard library (`csv`, `json`, `hmac`, `hashlib`, `re`, `datetime`) and works completely air-gapped.

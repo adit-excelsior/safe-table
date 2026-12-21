@@ -1,5 +1,5 @@
 name: "safe-table PII Gate"
-description: "Scan CSV/TSV/JSON/JSONL datasets in pull requests for raw PII before merging"
+description: "Scan CSV/TSV/JSON/JSONL/XLSX datasets in pull requests for common PII patterns before merging"
 branding:
   icon: "shield"
   color: "green"

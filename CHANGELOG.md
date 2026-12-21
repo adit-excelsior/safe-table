@@ -2,6 +2,16 @@
 
 All notable changes to `safe-table` will be documented in this file.
 
+## [0.2.1] - 2026-12-21
+### Fixed
+- **Fail-closed verification (`verify_no_leaks` and `safe-table verify`):** Standalone `safe-table verify` now shares the exact column classification logic (`build_column_plans`) used by `mask`, accepts `--keys`, `--no-auto-keys`, `--mask`, `--keep`, `--scrub`, `--sheets`, `--config`, and multiple `--source`/`--masked` paths, checks free-text regex PII tokens extracted from source cells, checks short (`1..3` char) raw structured values in their corresponding column, and verifies that every source table/sheet exists in the masked output.
+- **No false `PASS` on unchecked data:** Verification now returns `status="inconclusive"` (`passed=False`) whenever zero raw sensitive values were checked, no sensitive/free-text columns were classified, a source table/sheet is missing from masked outputs, or a configured sensitive/free-text column was skipped. `safe-table verify` exits `2` on `INCONCLUSIVE`, `1` on detected leaks, and `0` only on scoped `PASS`. `safe-table mask` exits `0` with a prominent warning (never printing `PASS`) when masking succeeds but the leak check is `INCONCLUSIVE`, and exits `1` on detected leaks.
+- **Audit report accuracy (`safe_table/report.py`):** Renamed reports to `safe-table Pseudonymization Audit Report`, added `INCONCLUSIVE` and `N/A` (no join keys) KPI states instead of reporting `PASS` or `100% Preserved`, included verification warnings, and added an explicit verification scope notice.
+
+### Added
+- **Secret-handling hygiene:** Added `SAFE_TABLE_SALT` environment variable support (precedence: `--salt` > `SAFE_TABLE_SALT` > `--config` `"salt"` with a `stderr` warning > random 128-bit salt), restricted vault file permissions to `0o600` on POSIX systems (local OS access control, not encryption at rest), and added explicit unencrypted plaintext warnings for `--vault`.
+- **Expanded documentation & CI:** Added `Known Limitations and Security Considerations` to `README.md`, qualified overbroad claims across `README.md`, `docs/USAGE.md`, `pyproject.toml`, `action.yml`, and `CONTRIBUTING.md`, documented the difference between successful masking and successful verification, and expanded the CI matrix to Python `3.9` through `3.13` with `.xlsx` smoke tests.
+
 ## [0.2.0] - 2026-12-18
 ### Added
 - Zero-dependency multi-sheet Excel (`.xlsx`) reader and writer (`safe_table/xlsx_io.py`) built purely on Python's standard library (`zipfile` + `xml.etree.ElementTree`), with no `openpyxl` or `pandas` required.
