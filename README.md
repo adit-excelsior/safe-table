@@ -3,7 +3,7 @@
 [![CI](https://github.com/adit-excelsior/safe-table/actions/workflows/ci.yml/badge.svg)](https://github.com/adit-excelsior/safe-table/actions/workflows/ci.yml)
 [![PyPI version](https://img.shields.io/pypi/v/safe-table.svg)](https://pypi.org/project/safe-table/)
 
-A **100% offline, zero-dependency Python CLI & library** that anonymizes relational datasets (`CSV`, `TSV`, `JSON`, `JSONL`, and **multi-sheet Excel `.xlsx`**) for LLMs, vendors, and BI demos **without breaking your SQL joins, group-bys, or date intervals**.
+An **offline, zero-dependency Python CLI & library** that pseudonymizes (masks) relational datasets (`CSV`, `TSV`, `JSON`, `JSONL`, and **multi-sheet Excel `.xlsx`**) for LLM exploration, vendor handoffs, and BI demos while preserving cross-table joins and per-entity date intervals.
 
 <p align="center">
   <img src="https://raw.githubusercontent.com/adit-excelsior/safe-table/main/docs/demo.gif" alt="safe-table CLI demo: scan, join-preserving mask, verify, and unmask" width="840" />
@@ -13,14 +13,14 @@ A **100% offline, zero-dependency Python CLI & library** that anonymizes relatio
 
 ## Why safe-table?
 
-Data analysts constantly want to explore real CSV exports in ChatGPT, Claude, Codex, or share sample extracts with contractors - but naive find-and-replace destroys foreign keys (`orders.csv` no longer joins to `customers.csv`), misses embedded emails inside free-text `notes` columns, and makes it impossible to map AI findings back to real accounts.
+Data analysts constantly want to explore CSV or Excel exports in ChatGPT, Claude, or Codex, or share sample extracts with contractors - but naive find-and-replace breaks foreign keys (`orders.csv` no longer joins to `customers.csv`), misses embedded emails inside free-text `notes` columns, and makes it tedious to map AI findings back to real accounts.
 
-`safe-table` solves all four problems in one offline command:
+`safe-table` addresses all four workflows offline using only the Python standard library:
 
-1. **Join-Preserving Pseudonymization:** Uses salted HMAC-SHA256 across *all* input files simultaneously so `CUST-1001` maps to the exact same pseudonym in `customers.csv`, `orders.csv`, and `support_tickets.csv`. Every `JOIN`, `GROUP BY`, and `COUNT(DISTINCT)` stays 100% identical.
-2. **Inline Free-Text Scrubbing:** Automatically detects and replaces raw customer names, emails, phones, IPs, and IDs embedded inside unstructured `notes` or `comments` columns - using the exact same cross-table pseudonyms.
-3. **Distribution-Safe Numeric Jitter & Interval-Preserving Date Shifts:** Perturb sensitive financial columns (`--jitter annual_revenue:0.05` or `--jitter-amounts 0.05`) and shift dates per entity (`--shift-dates 14`) so time-to-purchase intervals remain intact.
-4. **Reversible Local Vault (`unmask`) & Leak-Proof Audit Report:** Generates a gitignored local `.vault.json` to map AI output tables right back to real IDs, plus a self-contained **HTML/Markdown/JSON audit report** proving **0 raw PII leaks** and **100% join-key preservation**.
+1. **Join-Preserving Pseudonymization:** Uses salted HMAC-SHA256 across all input files and Excel tabs within a run so identically named, consistently formatted join keys (such as `CUST-1001` in `customer_id`) map to the same pseudonym across `customers.csv`, `orders.csv`, and `support_tickets.csv`.
+2. **Inline Free-Text Scrubbing:** Replaces known entities already masked in structured columns (exact case-sensitive match, length >= 4) plus standard PII regex patterns (emails, IPv4, hyphenated US SSNs, IBANs, separated phone numbers, Luhn card numbers) inside free-text columns using matching cross-table pseudonyms. Does not run NER for standalone prose names.
+3. **Bounded Numeric Jitter & Per-Entity Date Shifts:** Applies bounded per-cell multiplicative noise (`--jitter annual_revenue:0.05` or `--jitter-amounts 0.05`) to keep rough magnitudes close, and shifts ISO `YYYY-MM-DD` dates by a consistent per-entity offset (`--shift-dates 14`) so intra-entity intervals remain intact.
+4. **Reversible Local Vault (`unmask`) & Post-Masking Leak Check:** Optionally writes a local plaintext `.vault.json` mapping to restore AI output tables locally, plus a self-contained **HTML/Markdown/JSON audit report** documenting applied column actions, join key cardinality, numeric sum drift, and a scoped residual leak check.
 
 ---
 
@@ -28,31 +28,30 @@ Data analysts constantly want to explore real CSV exports in ChatGPT, Claude, Co
 
 ```bash
 pip install safe-table
+```
+
+Or clone the repository to run with the bundled sample files:
+
+```bash
 git clone https://github.com/adit-excelsior/safe-table.git
 cd safe-table
 
-# 1. Scan linked CSVs for PII and auto-detect shared join keys
+# 1. Scan linked files for detected PII patterns and shared join keys
 python -m safe_table scan examples/
 
-# 2. Anonymize all 3 linked tables together (or use --config examples/policy.json)
-python -m safe_table mask examples/customers.csv examples/orders.csv examples/support_tickets.csv   --keys customer_id   --jitter-amounts 0.05   --shift-dates 14   --out masked/   --vault .safe-table-vault.json   --report audit_report.html
+# 2. Pseudonymize all linked files in examples/ together (or use --config examples/policy.json)
+python -m safe_table mask examples/ --keys customer_id --jitter-amounts 0.05 --shift-dates 14 --out masked/ --vault .safe-table-vault.json --report audit_report.html
 
-# 3. Independently verify zero raw PII values leaked into masked/
-python -m safe_table verify --source examples/ --masked masked/
+# 3. Run standalone post-masking verification with matching policy/keys
+python -m safe_table verify --source examples/ --masked masked/ --keys customer_id
 
 # 4. After analyzing masked/ in your LLM or notebook, map results back locally
 python -m safe_table unmask masked/customers.csv --vault .safe-table-vault.json --out restored_customers.csv
 
 # Multi-sheet Excel (.xlsx) works offline with zero extra packages:
 python -m safe_table mask examples/crm_export.xlsx --keys customer_id --jitter-amounts 0.05 --shift-dates 14 --out masked_xlsx/ --vault .safe-table-vault.json --report audit_report.html
+python -m safe_table verify --source examples/crm_export.xlsx --masked masked_xlsx/crm_export.xlsx --keys customer_id
 python -m safe_table unmask masked_xlsx/crm_export.xlsx --vault .safe-table-vault.json --out restored_crm_export.xlsx
-```
-
-Or install locally as a CLI (`safe-table`):
-
-```bash
-pip install .
-safe-table scan examples/
 ```
 
 ---
@@ -69,7 +68,7 @@ safe-table scan examples/
 
 ## Visual Audit Report (`--report audit_report.html`)
 
-Every `mask` run can output a self-contained HTML audit report to attach to InfoSec/IT tickets - proving **0 raw PII leaks**, **100% cross-table join preservation**, and exact numeric sum drift:
+Every `mask` run can output a self-contained HTML, Markdown, or JSON audit report showing applied column actions, join-key overlap counts, numeric sum drift, and scoped residual leak-check results (verifying that no exact raw values from inspected columns or regex-detected free-text tokens appear verbatim in the masked output):
 
 <p align="center">
   <img src="https://raw.githubusercontent.com/adit-excelsior/safe-table/main/docs/audit-report-preview.png" alt="safe-table HTML audit report preview" width="840" />
@@ -81,15 +80,34 @@ Every `mask` run can output a self-contained HTML audit report to attach to Info
 
 | Feature | CLI Flag / Command | Details |
 | :--- | :--- | :--- |
-| **Dry-run PII & Join Discovery** | `safe-table scan <files>` | Auto-detects emails, phones, IPv4, SSNs, Luhn payment cards, names, companies, addresses, financial metrics, and free-text PII |
-| **Multi-Table Join Integrity** | `--keys customer_id,account_id` | Deterministic salted HMAC mapping across all files and Excel tabs (or auto-inferred) |
-| **Zero-Dependency Excel (`.xlsx`)** | `safe-table mask book.xlsx --sheets Tab1,Tab2` | Native OOXML multi-sheet read/write (no `openpyxl`/`pandas` needed); preserves joins across tabs & Excel dates |
-| **Realistic or Token Style** | `--style realistic \| token` | Outputs realistic synthetic names/companies or strict tokens (`PERSON_A1B2C3D4`, `ORG_...`) |
-| **Numeric Jitter** | `--jitter col:0.05` / `--jitter-amounts 0.05` | Deterministic bounded noise preserving currency symbols, decimal precision, and aggregate trends |
-| **Interval-Safe Date Shift** | `--shift-dates 14` | Shifts each entity's dates by the same deterministic offset so signup-to-order deltas never change |
-| **Reversible Local Vault** | `--vault .vault.json` + `unmask` | Reverse-maps LLM/vendor outputs back to original IDs without sending secrets off your machine |
-| **Audit Reports** | `--report audit.html \| .md \| .json` | Self-contained HTML/Markdown/JSON proof of 0 leaks, join overlap counts, and numeric sum drift |
-| **Reusable Policy File** | `--config policy.json` | Store repeatable masking rules in Git for CI/CD or team workflows |
+| **Dry-run PII & Join Discovery** | `safe-table scan <files>` | Heuristic header + first-500-row regex scan for emails, separated phones, IPv4, US SSNs, Luhn cards, names, companies, addresses, amounts, ISO dates, and free-text PII |
+| **Multi-Table Join Integrity** | `--keys customer_id,account_id` | Deterministic salted HMAC-SHA256 mapping across identically named, normalized key columns within a run |
+| **Zero-Dependency Excel (`.xlsx`)** | `safe-table mask book.xlsx --sheets Tab1,Tab2` | Native stdlib OOXML multi-sheet tabular read/write (no `openpyxl`/`pandas` needed); preserves joins across tabs and decodes Excel serial dates |
+| **Realistic or Token Style** | `--style realistic \| token` | Outputs fictional names/companies or compact tokens (`PERSON_A1B2C3D4`, `ORG_...`); token mode reduces realistic-pool collisions but is not collision-free or order-independent |
+| **Bounded Numeric Jitter** | `--jitter col:0.05` / `--jitter-amounts 0.05` | Deterministic per-cell multiplicative noise keeping rough magnitudes close (does not preserve exact variance, correlations, or derived column identities) |
+| **Per-Entity Date Shift** | `--shift-dates 14` | Shifts each entity's ISO `YYYY-MM-DD` dates by a consistent offset so intra-entity intervals stay intact |
+| **Reversible Local Vault** | `--vault .vault.json` + `unmask` | Writes local **unencrypted plaintext JSON** (`0o600` on POSIX) to reverse-map LLM/vendor outputs locally |
+| **Fail-Closed Verification** | `safe-table verify --source ... --masked ...` | Policy-aware residual match check (`--keys`, `--mask`, `--scrub`, `--config`, `--sheets`); returns `INCONCLUSIVE` (exit `2`) if coverage is incomplete |
+| **Audit Reports** | `--report audit.html \| .md \| .json` | Self-contained HTML/Markdown/JSON summary of column actions, join overlap counts, numeric sum drift, and scoped leak-check status |
+| **Reusable Policy File** | `--config policy.json` | Store repeatable masking and verification rules in Git (keep secrets in `SAFE_TABLE_SALT`, never in `policy.json`) |
+
+---
+
+## Known Limitations and Security Considerations
+
+`safe-table` is a developing, offline-first open-source utility designed to reduce sensitive data exposure during everyday analytics, BI prototyping, and LLM exploration. It is **not** an enterprise privacy platform or a drop-in legal anonymization tool. Please review these limitations in `0.2.1` before using it on sensitive data:
+
+* **Pseudonymization, not irreversible anonymization:** Masked outputs are deterministically pseudonymized and retain quasi-identifiers (such as city, tier, shifted dates, and approximate amounts). Do not rely on `safe-table` alone to satisfy GDPR, HIPAA, PCI-DSS, or other statutory anonymization requirements.
+* **HMAC salt vs. reversible vault:** HMAC-SHA256 is a one-way keyed hash, so the `--salt` / `SAFE_TABLE_SALT` value alone cannot algebraically reverse arbitrary pseudonyms. However, a leaked salt enables offline forward-hashing (dictionary or brute-force guessing against low-entropy values like SSNs, phone numbers, or sequential IDs) and cross-dataset linking. By contrast, the optional `--vault` file stores a direct plaintext lookup table (`masked -> original`) that immediately reverses every stored pseudonym.
+* **Vault file is unencrypted plaintext:** On POSIX systems, `--vault` creates the file with `0o600` permissions, which is local OS access control and **not** encryption at rest (and does not apply equivalently on Windows). Never upload `.safe-table-vault.json`, share it, or commit it to Git; delete it once unmasking is finished. Vault encryption is planned for a future release (`0.5.0`).
+* **Heuristic detection & 500-row scan window:** Automatic detection inspects snake_case English column headers and up to the first 500 rows per table using match-rate thresholds. Sparse PII, PII appearing only after row 500, or unusual/non-English headers can be missed. Always run `safe-table scan` first and declare sensitive columns explicitly via `--keys`, `--mask`, `--scrub`, or `--config policy.json`.
+* **Free-text scrubbing without NER:** Free-text scrubbing replaces entities already masked in structured columns (exact case-sensitive match, length >= 4) plus standard regex patterns (emails, IPv4, hyphenated US SSNs, IBANs, separated phone numbers, Luhn card numbers). Names, companies, or addresses appearing *only* in unstructured prose, case/partial-name variants, IPv6, and unseparated mobile numbers are not automatically detected.
+* **Scope of verification & masking vs. verification exit codes:** A `PASS` from `verify` or the in-run leak check confirms only that no exact raw values from the inspected structured columns or regex-detected source free-text tokens appeared verbatim in the masked output; it never guarantees zero PII in unclassified columns or standalone prose. If coverage is incomplete (zero sensitive values inspected, no sensitive columns classified, missing masked tables/sheets, or skipped configured columns), verification reports `INCONCLUSIVE`: `safe-table verify` exits `2`, while `safe-table mask` completes masking and exits `0` with a prominent warning (never printing `PASS`). Actual detected residual leaks return exit code `1` for both commands.
+* **Multi-sheet Excel (`.xlsx`) is data-only:** Reading and writing `.xlsx` extracts flat tabular cell values and builds a new workbook. Formulas (only cached values are read), charts, pivot tables, comments, merged cells, conditional formatting, custom number formats, and hidden sheet states are not preserved. Worksheets must place column headers in the first non-empty row, and decoded dates are written back as ISO text strings.
+* **Numeric jitter & date shifting constraints:** Numeric jitter applies independent bounded noise per cell; it does not preserve exact variance, correlations, or derived column identities (`quantity * unit_price = total`), and currently requires standard dot-decimal formatting (`-500.00`, not `-$500.00` or `1.234,56`). Date shifting supports ISO `YYYY-MM-DD` dates and timestamps only.
+* **Nested JSON/JSONL & CSV assumptions:** Nested JSON objects/arrays are flattened to strings rather than traversed structurally. CSV inputs must be UTF-8 comma-delimited with unique headers and consistent column counts.
+* **Dataset scale:** `0.2.1` loads tables into memory and runs an $O(R 	imes S)$ leak check, making it best suited for small-to-medium analyst extracts (hundreds to low thousands of rows) rather than large warehouse dumps.
+* **Join & cross-run consistency boundaries:** Join preservation requires identically named, consistently formatted key columns within a run (`customers.id` and `orders.customer_id` map to separate namespaces). Cross-run determinism with a shared salt can drift if collisions occur because collision retries depend on row encounter order and batch inputs; `--style token` reduces realistic-pool collisions compared to small word lists, but does not guarantee collision-free or order-independent mappings.
 
 ---
 
@@ -103,17 +121,17 @@ tables = [load_table(Path("examples/customers.csv")), load_table(Path("examples/
 config = MaskConfig(keys=["customer_id"], jitter={"amount_usd": 0.05}, shift_dates_days=14)
 result = MaskingEngine(config).process_tables(tables)
 
-assert result.leak_check.passed
+assert result.leak_check.status == "pass"
 assert all(j.preserved for j in result.join_checks)
 Path("audit.html").write_text(render_html_report(result), encoding="utf-8")
 ```
 
 ## Use as a GitHub Action (PR PII Gate)
 
-Prevent accidental commits of raw PII CSVs in pull requests:
+Prevent accidental commits of datasets with common raw PII patterns in pull requests:
 
 ```yaml
-- uses: adit-excelsior/safe-table@v0.1.0
+- uses: adit-excelsior/safe-table@v0.2.1
   with:
     path: "data/"
     fail-on-pii: "true"
