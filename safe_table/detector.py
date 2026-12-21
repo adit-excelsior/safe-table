@@ -5,6 +5,7 @@ from dataclasses import asdict, dataclass
 from typing import Dict, List, Optional, Tuple
 
 from .io_utils import TableData
+from .numeric import parse_numeric
 
 EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
 PHONE_RE = re.compile(
@@ -115,21 +116,16 @@ def detect_pii_in_text(text: str) -> List[Tuple[str, str]]:
     return hits
 
 
-def _is_numeric_str(val: str) -> bool:
-    cleaned = val.strip().replace(",", "").replace("$", "").replace("€", "").replace("£", "").replace("₹", "")
-    if cleaned.startswith("(") and cleaned.endswith(")"):
-        cleaned = "-" + cleaned[1:-1]
-    try:
-        float(cleaned)
-        return True
-    except ValueError:
-        return False
+def _is_numeric_str(val: str, number_format: str = "dot") -> bool:
+    parsed, _ = parse_numeric(val, number_format=number_format)
+    return parsed is not None
 
 
 def scan_table(
     table: TableData,
     explicit_keys: Optional[List[str]] = None,
     sample_limit: int = 500,
+    number_format: str = "dot",
 ) -> TableScan:
     key_set = set(explicit_keys or [])
     findings: List[ColumnFinding] = []
@@ -257,7 +253,7 @@ def scan_table(
         for category, pattern, conf in HEADER_RULES:
             if pattern.search(col):
                 if category == "amount":
-                    if n > 0 and sum(1 for v in non_empty if _is_numeric_str(v)) / n >= 0.7:
+                    if n > 0 and sum(1 for v in non_empty if _is_numeric_str(v, number_format=number_format)) / n >= 0.7:
                         findings.append(
                             ColumnFinding(
                                 column=col,

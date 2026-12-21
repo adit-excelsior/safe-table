@@ -17,6 +17,7 @@ from .io_utils import (
     save_table,
     save_tables,
 )
+from .numeric import VALID_NUMBER_FORMATS, validate_jitter_fraction, validate_number_format
 from .report import render_html_report, render_json_report, render_markdown_report
 from .xlsx_io import write_xlsx_sheets
 
@@ -35,10 +36,9 @@ def _parse_jitter_args(items: List[str]) -> Dict[str, float]:
             if ":" not in part:
                 raise ValueError(f"Invalid --jitter spec '{part}'. Use 'column:fraction' (e.g., revenue:0.05).")
             col, frac_str = part.split(":", 1)
-            frac = float(frac_str)
-            if frac < 0 or frac > 1:
-                raise ValueError(f"Jitter fraction for '{col}' must be between 0 and 1 (got {frac}).")
-            out[col.strip()] = frac
+            col_clean = col.strip()
+            frac_dec = validate_jitter_fraction(frac_str, label=col_clean)
+            out[col_clean] = float(frac_dec)
     return out
 
 
@@ -134,7 +134,11 @@ def _cmd_mask(args: argparse.Namespace) -> int:
     mask_cols = _parse_csv_arg(args.mask) if args.mask else list(cfg_data.get("mask_columns", []))
     keep_cols = _parse_csv_arg(args.keep) if args.keep else list(cfg_data.get("keep_columns", []))
     scrub_cols = _parse_csv_arg(args.scrub) if args.scrub else list(cfg_data.get("scrub_columns", []))
-    jitter_map: Dict[str, float] = dict(cfg_data.get("jitter", {}))
+    raw_cfg_jitter = cfg_data.get("jitter", {})
+    jitter_map: Dict[str, float] = {}
+    if isinstance(raw_cfg_jitter, dict):
+        for j_col, j_val in raw_cfg_jitter.items():
+            jitter_map[str(j_col)] = float(validate_jitter_fraction(j_val, label=str(j_col)))
     if args.jitter:
         jitter_map.update(_parse_jitter_args(args.jitter))
 
@@ -153,6 +157,12 @@ def _cmd_mask(args: argparse.Namespace) -> int:
     else:
         resolved_salt = None
 
+    raw_jitter_amounts = args.jitter_amounts if args.jitter_amounts is not None else cfg_data.get("jitter_amounts", 0.0)
+    resolved_jitter_amounts = float(validate_jitter_fraction(raw_jitter_amounts, label="jitter_amounts"))
+    resolved_num_fmt = validate_number_format(
+        args.number_format if args.number_format is not None else str(cfg_data.get("number_format", "dot"))
+    )
+
     config = MaskConfig(
         salt=resolved_salt,
         keys=keys,
@@ -160,10 +170,11 @@ def _cmd_mask(args: argparse.Namespace) -> int:
         keep_columns=keep_cols,
         scrub_columns=scrub_cols,
         jitter=jitter_map,
-        jitter_amounts=args.jitter_amounts if args.jitter_amounts is not None else float(cfg_data.get("jitter_amounts", 0.0)),
+        jitter_amounts=resolved_jitter_amounts,
         shift_dates_days=args.shift_dates if args.shift_dates is not None else int(cfg_data.get("shift_dates_days", 0)),
         style=args.style or str(cfg_data.get("style", "realistic")),
         preserve_domain=bool(args.preserve_domain or cfg_data.get("preserve_domain", False)),
+        number_format=resolved_num_fmt,
     )
 
     engine = MaskingEngine(config)
@@ -197,10 +208,17 @@ def _cmd_mask(args: argparse.Namespace) -> int:
             )
     if result.jitter_summaries:
         for js in result.jitter_summaries:
+            unchanged_note = f", unchanged={js.skipped_unparsed}" if js.skipped_unparsed else ""
+            src_disp = f"{js.source_sum:,.2f}" if js.source_sum is not None else (js.source_sum_decimal or "N/A (>float64)")
+            msk_disp = f"{js.masked_sum:,.2f}" if js.masked_sum is not None else (js.masked_sum_decimal or "N/A (>float64)")
+            delta_disp = f"{js.sum_delta_pct:+.3f}%" if js.sum_delta_pct is not None else "N/A"
             print(
-                f"  Jitter {js.table}.{js.column}: sum {js.source_sum:,.2f} -> {js.masked_sum:,.2f} "
-                f"({js.sum_delta_pct:+.3f}%)"
+                f"  Jitter {js.table}.{js.column}: count={js.count}{unchanged_note}, "
+                f"sum {src_disp} -> {msk_disp} ({delta_disp})"
             )
+            if js.warnings:
+                for w in js.warnings:
+                    print(f"  Warning: {w}", file=sys.stderr)
 
     lc = result.leak_check
     if lc.status == "pass":
@@ -366,6 +384,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_mask.add_argument("--scrub", default="", help="Extra free-text columns to scrub for embedded PII")
     p_mask.add_argument("--jitter", action="append", default=[], help="Numeric jitter spec: col:fraction (e.g., annual_revenue:0.05)")
     p_mask.add_argument("--jitter-amounts", type=float, default=None, help="Auto-jitter all detected financial/amount columns by fraction (e.g., 0.05)")
+    p_mask.add_argument("--number-format", choices=list(VALID_NUMBER_FORMATS), default=None, help="Numeric locale convention for jitter parsing: dot (default, 1,234.56), comma (1.234,56), indian (1,23,456.78), or auto (strictly unambiguous per cell)")
     p_mask.add_argument("--shift-dates", type=int, default=None, help="Deterministically shift ISO date columns by +/-N days per entity")
     p_mask.add_argument("--style", choices=["realistic", "token"], default=None, help="Pseudonym style (default: realistic)")
     p_mask.add_argument("--preserve-domain", action="store_true", help="Keep original email domains when masking emails")
