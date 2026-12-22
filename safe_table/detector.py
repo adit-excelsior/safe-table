@@ -116,6 +116,11 @@ def detect_pii_in_text(text: str) -> List[Tuple[str, str]]:
     return hits
 
 
+def _normalize_header_for_detection(col: str) -> str:
+    """Strip surrounding whitespace solely for header-based PII detection."""
+    return col.strip()
+
+
 def _is_numeric_str(val: str, number_format: str = "dot") -> bool:
     parsed, _ = parse_numeric(val, number_format=number_format)
     return parsed is not None
@@ -245,13 +250,15 @@ def scan_table(
                 )
                 continue
 
-        # 2. Header-based detection
-        if NON_PERSON_NAME_RE.search(col):
+        # 2. Header-based detection (normalise surrounding whitespace for matching only;
+        #    original column name, dictionary keys, and join-key identities stay untouched)
+        norm_col = _normalize_header_for_detection(col)
+        if not norm_col or NON_PERSON_NAME_RE.search(norm_col):
             continue
 
         matched_header = False
         for category, pattern, conf in HEADER_RULES:
-            if pattern.search(col):
+            if pattern.search(norm_col):
                 if category == "amount":
                     if n > 0 and sum(1 for v in non_empty if _is_numeric_str(v, number_format=number_format)) / n >= 0.7:
                         findings.append(

@@ -22,6 +22,7 @@ from safe_table import (
     render_markdown_report,
     scan_table,
     unmask_rows,
+    CSVIntegrityError,
     DEFAULT_ROUNDING,
     format_numeric,
     parse_numeric,
@@ -712,11 +713,11 @@ class TestSafeTable(unittest.TestCase):
 
     def test_version_and_readme_pypi_urls_clean(self):
         repo_root = self.examples_dir.parent
-        self.assertEqual(safe_table.__version__, "0.2.2")
+        self.assertEqual(safe_table.__version__, "0.2.3")
         pyproj = (repo_root / "pyproject.toml").read_text(encoding="utf-8")
-        self.assertIn('version = "0.2.2"', pyproj)
+        self.assertIn('version = "0.2.3"', pyproj)
         changelog = (repo_root / "CHANGELOG.md").read_text(encoding="utf-8")
-        self.assertIn("## [0.2.2]", changelog)
+        self.assertIn("## [0.2.3]", changelog)
         readme = (repo_root / "README.md").read_text(encoding="utf-8")
         self.assertIn("## Known Limitations and Security Considerations", readme)
         self.assertNotIn('src="docs/', readme)
@@ -1314,6 +1315,740 @@ class TestSafeTable(unittest.TestCase):
             self.assertIn(f"total skipped: {len(sentinels)}", err_txt)
             self.assertIn("Numeric Parsing Warnings", html_rep.read_text(encoding="utf-8"))
             self.assertIn("### Numeric Parsing Warnings", md_rep.read_text(encoding="utf-8"))
+
+
+
+    # ------------------------------------------------------------------
+    # v0.2.3 CSV/TSV Input Integrity Regression Tests
+    # ------------------------------------------------------------------
+    def test_023_encodings_utf8_bom_utf16_cp1252_latin1_and_invalid(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_p = Path(tmp)
+            sample_csv = (
+                "customer_id,full_name,email,city\n"
+                "CUST-1,José García,jose.garcia@demo.example,Málaga\n"
+                "CUST-2,Zoë Müller,zoe.muller@demo.example,München\n"
+            )
+
+            # 1. Plain UTF-8, UTF-8 with BOM, UTF-16 LE with BOM, UTF-16 BE with BOM
+            enc_cases = [
+                ("plain_utf8.csv", sample_csv.encode("utf-8"), None),
+                ("utf8_bom.csv", b"\xef\xbb\xbf" + sample_csv.encode("utf-8"), None),
+                ("utf16_le_bom.csv", b"\xff\xfe" + sample_csv.encode("utf-16-le"), None),
+                ("utf16_be_bom.csv", b"\xfe\xff" + sample_csv.encode("utf-16-be"), None),
+                ("utf16_le_explicit.csv", sample_csv.encode("utf-16-le"), "utf-16-le"),
+            ]
+            for fname, raw_bytes, enc_override in enc_cases:
+                p = tmp_p / fname
+                p.write_bytes(raw_bytes)
+                tbl = load_table(p, encoding=enc_override)
+                self.assertEqual(tbl.columns, ["customer_id", "full_name", "email", "city"], msg=fname)
+                self.assertEqual(len(tbl.rows), 2)
+                self.assertEqual(tbl.rows[0]["full_name"], "José García")
+                self.assertEqual(tbl.rows[1]["city"], "München")
+
+            # 2. CP1252 (with € / smart-quote) & Latin-1: MUST fail strict UTF-8 by default, succeed with explicit override
+            cp1252_text = (
+                "customer_id,full_name,email,notes\n"
+                "CUST-1,José García,jose@demo.example,Paid €150 — café\n"
+            )
+            cp_path = tmp_p / "win_cp1252.csv"
+            cp_path.write_bytes(cp1252_text.encode("cp1252"))
+            with self.assertRaises(CSVIntegrityError) as ctx_cp:
+                load_table(cp_path)
+            self.assertIn("strict UTF-8", str(ctx_cp.exception))
+            self.assertIn("--encoding cp1252", str(ctx_cp.exception))
+            self.assertNotIn("José", str(ctx_cp.exception))
+            self.assertNotIn("jose@demo.example", str(ctx_cp.exception))
+
+            tbl_cp = load_table(cp_path, encoding="cp1252")
+            self.assertEqual(tbl_cp.rows[0]["full_name"], "José García")
+            self.assertIn("€150", tbl_cp.rows[0]["notes"])
+
+            latin_text = (
+                "customer_id,full_name,email,city\n"
+                "CUST-1,Françoise Renée,francoise@demo.example,Québec\n"
+            )
+            lat_path = tmp_p / "legacy_latin1.csv"
+            lat_path.write_bytes(latin_text.encode("latin-1"))
+            with self.assertRaises(CSVIntegrityError):
+                load_table(lat_path)
+            tbl_lat = load_table(lat_path, encoding="latin-1")
+            self.assertEqual(tbl_lat.rows[0]["full_name"], "Françoise Renée")
+            self.assertEqual(tbl_lat.rows[0]["city"], "Québec")
+
+            # 3. Invalid bytes under explicit UTF-8 / ASCII, UTF-32 BOM rejected by default, unknown/non-text codec rejected
+            bad_utf8 = tmp_p / "corrupt.csv"
+            bad_utf8.write_bytes(b"id,name\n1,\xff\xfe\xfd\n")
+            with self.assertRaises(CSVIntegrityError):
+                load_table(bad_utf8, encoding="utf-8")
+
+            utf32_p = tmp_p / "u32.csv"
+            utf32_p.write_bytes(sample_csv.encode("utf-32"))
+            with self.assertRaises(CSVIntegrityError) as ctx_u32:
+                load_table(utf32_p)
+            self.assertIn("UTF-32 BOM", str(ctx_u32.exception))
+
+            with self.assertRaises(ValueError):
+                load_table(cp_path, encoding="not-a-real-codec-xyz")
+            with self.assertRaises(ValueError):
+                load_table(cp_path, encoding="base64")
+            with self.assertRaises(ValueError):
+                load_table(cp_path, encoding="   ")
+
+            # 4. UTF-16 without BOM read as UTF-8 catches NUL byte cleanly
+            u16_nobom = tmp_p / "u16_nobom.csv"
+            u16_nobom.write_bytes("a,b\n1,2\n".encode("utf-16-le"))
+            with self.assertRaises(CSVIntegrityError) as ctx_nul:
+                load_table(u16_nobom)
+            self.assertIn("NUL byte", str(ctx_nul.exception))
+
+    def test_023_delimiters_comma_tab_semicolon_pipe_and_invalid(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_p = Path(tmp)
+
+            # Default CSV (comma) and default TSV (tab)
+            p_csv = tmp_p / "c.csv"
+            p_csv.write_text("customer_id,full_name,email\nCUST-1,Alice Smith,alice@demo.example\n", encoding="utf-8")
+            t_csv = load_table(p_csv)
+            self.assertEqual(t_csv.delimiter, ",")
+            self.assertEqual(t_csv.columns, ["customer_id", "full_name", "email"])
+
+            p_tsv = tmp_p / "c.tsv"
+            p_tsv.write_text("customer_id\tfull_name\temail\nCUST-1\tAlice Smith\talice@demo.example\n", encoding="utf-8")
+            t_tsv = load_table(p_tsv)
+            self.assertEqual(t_tsv.delimiter, "\t")
+            self.assertEqual(t_tsv.rows[0]["full_name"], "Alice Smith")
+
+            # Explicit semicolon and pipe delimiters
+            p_semi = tmp_p / "eu.csv"
+            p_semi.write_text('customer_id;full_name;notes\nCUST-1;Alice Smith;"Has ; semicolon"\n', encoding="utf-8")
+            t_semi = load_table(p_semi, delimiter=";")
+            self.assertEqual(t_semi.delimiter, ";")
+            self.assertEqual(t_semi.columns, ["customer_id", "full_name", "notes"])
+            self.assertEqual(t_semi.rows[0]["notes"], "Has ; semicolon")
+
+            p_pipe = tmp_p / "pipe.csv"
+            p_pipe.write_text('customer_id|full_name|notes\nCUST-1|Alice Smith|"Has | pipe"\n', encoding="utf-8")
+            t_pipe = load_table(p_pipe, delimiter="|")
+            self.assertEqual(t_pipe.delimiter, "|")
+            self.assertEqual(t_pipe.rows[0]["notes"], "Has | pipe")
+
+            # Default CSV reader does NOT silently guess ';' delimiter
+            t_unguessed = load_table(p_semi)
+            self.assertEqual(t_unguessed.columns, ["customer_id;full_name;notes"])
+
+            # Invalid delimiters rejected cleanly
+            for bad_d in ("", "::", "\n", "\r", '"', "\x00"):
+                with self.assertRaises(ValueError):
+                    load_table(p_csv, delimiter=bad_d)
+
+            # CLI rejects invalid delimiter with exit code 2
+            err = io.StringIO()
+            with redirect_stderr(err):
+                rc = cli.main(["scan", str(p_csv), "--delimiter", "::"])
+            self.assertEqual(rc, 2)
+            self.assertIn("Delimiter must be a single character", err.getvalue())
+
+    def test_023_ragged_rows_short_long_multiline_and_privacy_safe_diagnostics(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_p = Path(tmp)
+            secret_name = "SECRET_PERSON_9988"
+            secret_email = "secret.vip99@private.example"
+
+            # Short row after a quoted multiline record (tests logical record vs physical line!)
+            short_p = tmp_p / "short.csv"
+            short_p.write_text(
+                "customer_id,full_name,notes\n"
+                f'CUST-1,"{secret_name}","line 1\nline 2\nline 3"\n'
+                f"CUST-2,{secret_email}\n",
+                encoding="utf-8",
+            )
+            with self.assertRaises(CSVIntegrityError) as ctx_s:
+                load_table(short_p)
+            msg_s = str(ctx_s.exception)
+            self.assertIn(str(short_p), msg_s)
+            self.assertIn("logical record 2", msg_s)
+            self.assertIn("physical line 5", msg_s)
+            self.assertIn("expected 3 field(s), found 2", msg_s)
+            self.assertIn("fewer", msg_s)
+            self.assertNotIn(secret_name, msg_s)
+            self.assertNotIn(secret_email, msg_s)
+
+            # Long row with extra trailing field
+            long_p = tmp_p / "long.csv"
+            long_p.write_text(
+                "customer_id,full_name\n"
+                f"CUST-1,{secret_name}\n"
+                f"CUST-2,Normal,{secret_email}\n",
+                encoding="utf-8",
+            )
+            with self.assertRaises(CSVIntegrityError) as ctx_l:
+                load_table(long_p)
+            msg_l = str(ctx_l.exception)
+            self.assertIn("logical record 2", msg_l)
+            self.assertIn("physical line 3", msg_l)
+            self.assertIn("expected 2 field(s), found 3", msg_l)
+            self.assertIn("more", msg_l)
+            self.assertNotIn(secret_name, msg_l)
+            self.assertNotIn(secret_email, msg_l)
+
+            # Blank line inside CSV rejected as ragged 0-field row rather than silently skipped
+            blank_line_p = tmp_p / "blank_line.csv"
+            blank_line_p.write_text("a,b\n1,2\n\n3,4\n", encoding="utf-8")
+            with self.assertRaises(CSVIntegrityError) as ctx_b:
+                load_table(blank_line_p)
+            self.assertIn("expected 2 field(s), found 0", str(ctx_b.exception))
+
+            # CLI mask must fail (exit 2) and MUST NOT create output files on ragged input
+            out_dir = tmp_p / "should_not_exist"
+            err = io.StringIO()
+            with redirect_stderr(err):
+                rc = cli.main(["mask", str(short_p), "--out", str(out_dir)])
+            self.assertEqual(rc, 2)
+            self.assertFalse(out_dir.exists())
+            self.assertNotIn(secret_name, err.getvalue())
+            self.assertNotIn(secret_email, err.getvalue())
+
+    def test_023_duplicate_blank_and_preserved_headers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_p = Path(tmp)
+
+            # Duplicate headers rejected with exact column name and 1-based positions
+            dup_p = tmp_p / "dup.csv"
+            dup_p.write_text(
+                "customer_id,email,full_name,email\n"
+                "CUST-1,first@demo.example,Alice,second@demo.example\n",
+                encoding="utf-8",
+            )
+            with self.assertRaises(CSVIntegrityError) as ctx_d:
+                load_table(dup_p)
+            msg_d = str(ctx_d.exception)
+            self.assertIn("Duplicate header(s)", msg_d)
+            self.assertIn("'email' at columns 2, 4", msg_d)
+            self.assertNotIn("first@demo.example", msg_d)
+            self.assertNotIn("second@demo.example", msg_d)
+
+            # Blank and whitespace-only headers rejected with exact 1-based positions
+            blank_p = tmp_p / "blank_hdr.csv"
+            blank_p.write_text("customer_id,,   ,email\nCUST-1,x,y,a@demo.example\n", encoding="utf-8")
+            with self.assertRaises(CSVIntegrityError) as ctx_bl:
+                load_table(blank_p)
+            msg_bl = str(ctx_bl.exception)
+            self.assertIn("Blank or whitespace-only header(s)", msg_bl)
+            self.assertIn("2, 3", msg_bl)
+
+            # Legitimate headers with casing and spaces are preserved verbatim (never trimmed or lowercased)
+            legit_p = tmp_p / "legit_hdr.csv"
+            legit_p.write_text("Customer_ID,  Lead Name ,ID,id\nC-1,Alice,10,20\n", encoding="utf-8")
+            tbl = load_table(legit_p)
+            self.assertEqual(tbl.columns, ["Customer_ID", "  Lead Name ", "ID", "id"])
+            self.assertEqual(tbl.rows[0]["  Lead Name "], "Alice")
+            self.assertEqual(tbl.rows[0]["ID"], "10")
+            self.assertEqual(tbl.rows[0]["id"], "20")
+
+    def test_023_quoting_multiline_crlf_lf_empty_trailing_and_malformed_quotes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_p = Path(tmp)
+
+            # Complex valid CSV: quoted commas, escaped quotes, quoted multiline (LF & CRLF), empty & trailing empty fields
+            complex_crlf = (
+                "customer_id,full_name,agent_notes,trailing\r\n"
+                'CUST-1,"Sharma, Ananya","Said ""hello""\r\non line 2, email ananya@demo.example",\r\n'
+                'CUST-2,"", "",\r\n'
+                "CUST-3,Bob Lee,,\r\n"
+            )
+            p_ok = tmp_p / "complex_crlf.csv"
+            p_ok.write_bytes(complex_crlf.encode("utf-8"))
+            tbl = load_table(p_ok)
+            self.assertEqual(len(tbl.rows), 3)
+            self.assertEqual(tbl.rows[0]["full_name"], "Sharma, Ananya")
+            self.assertEqual(tbl.rows[0]["agent_notes"], 'Said "hello"\r\non line 2, email ananya@demo.example')
+            self.assertEqual(tbl.rows[0]["trailing"], "")
+            self.assertEqual(tbl.rows[1]["full_name"], "")
+            self.assertEqual(tbl.rows[2]["agent_notes"], "")
+            self.assertEqual(tbl.rows[2]["trailing"], "")
+
+            # Round-trip save & reload preserves exact multiline/quoted structure
+            saved_p = tmp_p / "re_saved.csv"
+            save_table(tbl, saved_p)
+            reloaded = load_table(saved_p)
+            self.assertEqual(reloaded.columns, tbl.columns)
+            self.assertEqual(reloaded.rows, tbl.rows)
+
+            # LF endings + header-only CSV + completely empty CSV
+            p_lf = tmp_p / "lf.csv"
+            p_lf.write_bytes(b'a,b,c\n1,"x\ny",\n,,\n')
+            t_lf = load_table(p_lf)
+            self.assertEqual(t_lf.rows, [{"a": "1", "b": "x\ny", "c": ""}, {"a": "", "b": "", "c": ""}])
+
+            p_hdr_only = tmp_p / "hdr_only.csv"
+            p_hdr_only.write_text("a,b,c\n", encoding="utf-8")
+            t_ho = load_table(p_hdr_only)
+            self.assertEqual(t_ho.columns, ["a", "b", "c"])
+            self.assertEqual(t_ho.rows, [])
+
+            p_empty = tmp_p / "empty.csv"
+            p_empty.write_text("", encoding="utf-8")
+            t_emp = load_table(p_empty)
+            self.assertEqual(t_emp.columns, [])
+            self.assertEqual(t_emp.rows, [])
+
+            # Malformed quoting cases MUST fail cleanly without leaking raw cell values
+            secret_tok = "MALFORMED_SECRET_7788"
+            malformed_cases = [
+                ("unclosed.csv", f'id,note\n1,"{secret_tok},unclosed\n2,ok\n'),
+                ("trailing_after_quote.csv", f'id,note\n1,"{secret_tok}"extra\n'),
+                ("unescaped_inner_quote.csv", f'id,note\n1,"bad "{secret_tok}" quote"\n'),
+                ("malformed_header.csv", f'"id,{secret_tok}\n1,2\n'),
+            ]
+            for fname, content in malformed_cases:
+                mp = tmp_p / fname
+                mp.write_text(content, encoding="utf-8")
+                with self.assertRaises(CSVIntegrityError, msg=fname) as ctx_m:
+                    load_table(mp)
+                self.assertNotIn(secret_tok, str(ctx_m.exception))
+                self.assertIn("Malformed CSV/TSV", str(ctx_m.exception))
+
+    def test_023_full_cli_workflow_semicolon_cp1252_and_pipe_joins(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_p = Path(tmp)
+            # Linked European CP1252 + semicolon CSVs with quoted multiline notes & EU comma numbers
+            c_path = tmp_p / "customers_eu.csv"
+            o_path = tmp_p / "orders_eu.csv"
+            c_text = (
+                "customer_id;full_name;email;annual_revenue;agent_notes\r\n"
+                'CUST-1;José García;jose.garcia@eu-demo.example;€1.234,56;"Line 1; José García\r\nEmail jose.garcia@eu-demo.example"\r\n'
+                'CUST-2;Zoë Müller;zoe.muller@eu-demo.example;€2.500,00;"VIP ""Gold""; account CUST-2"\r\n'
+            )
+            o_text = (
+                "order_id;customer_id;amount_usd;order_date\r\n"
+                "ORD-1;CUST-1;€150,50;2025-01-10\r\n"
+                "ORD-2;CUST-2;€320,25;2025-02-14\r\n"
+                "ORD-3;CUST-1;€99,90;2025-03-01\r\n"
+            )
+            c_path.write_bytes(c_text.encode("cp1252"))
+            o_path.write_bytes(o_text.encode("cp1252"))
+
+            # 1. scan
+            s_out = io.StringIO()
+            with redirect_stdout(s_out):
+                rc_s = cli.main(["scan", str(c_path), str(o_path), "--delimiter", ";", "--encoding", "cp1252"])
+            self.assertEqual(rc_s, 0)
+            self.assertIn("Suggested shared join keys (--keys): customer_id", s_out.getvalue())
+
+            # 2. mask (via policy.json with delimiter & encoding)
+            policy_p = tmp_p / "eu_policy.json"
+            policy_p.write_text(
+                json.dumps(
+                    {
+                        "keys": ["customer_id"],
+                        "delimiter": ";",
+                        "encoding": "cp1252",
+                        "number_format": "comma",
+                        "jitter_amounts": 0.05,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            out_dir = tmp_p / "masked_eu"
+            vault_p = tmp_p / "eu_vault.json"
+            m_out = io.StringIO()
+            with redirect_stdout(m_out):
+                rc_m = cli.main(
+                    [
+                        "mask", str(c_path), str(o_path),
+                        "--config", str(policy_p),
+                        "--salt", "eu-e2e-salt",
+                        "--out", str(out_dir),
+                        "--vault", str(vault_p),
+                    ]
+                )
+            self.assertEqual(rc_m, 0)
+            self.assertIn("[PRESERVED]", m_out.getvalue())
+            self.assertIn("PASS", m_out.getvalue())
+
+            # Verify masked outputs preserved ';' delimiter, UTF-8 encoding, multiline notes, and joins!
+            mc = load_table(out_dir / "customers_eu.csv", delimiter=";")
+            mo = load_table(out_dir / "orders_eu.csv", delimiter=";")
+            self.assertEqual(mc.columns, ["customer_id", "full_name", "email", "annual_revenue", "agent_notes"])
+            self.assertEqual(mo.columns, ["order_id", "customer_id", "amount_usd", "order_date"])
+            self.assertEqual(mc.rows[0]["customer_id"], mo.rows[0]["customer_id"])
+            self.assertEqual(mc.rows[0]["customer_id"], mo.rows[2]["customer_id"])
+            self.assertEqual(mc.rows[1]["customer_id"], mo.rows[1]["customer_id"])
+            self.assertIn("\n", mc.rows[0]["agent_notes"])
+            self.assertNotIn("José García", mc.rows[0]["agent_notes"])
+            self.assertNotIn("jose.garcia@eu-demo.example", mc.rows[0]["agent_notes"])
+
+            # 3. verify using same --config (reads cp1252 source and UTF-8 masked with ';' delimiter)
+            v_out = io.StringIO()
+            with redirect_stdout(v_out):
+                rc_v = cli.main(
+                    [
+                        "verify",
+                        "--source", str(c_path), str(o_path),
+                        "--masked", str(out_dir),
+                        "--config", str(policy_p),
+                    ]
+                )
+            self.assertEqual(rc_v, 0)
+            self.assertIn("PASS:", v_out.getvalue())
+
+            # 4. unmask preserves ';' delimiter and restores original José García & CUST-1
+            restored_p = tmp_p / "restored_eu.csv"
+            u_out = io.StringIO()
+            with redirect_stdout(u_out):
+                rc_u = cli.main(
+                    [
+                        "unmask", str(out_dir / "customers_eu.csv"),
+                        "--delimiter", ";",
+                        "--vault", str(vault_p),
+                        "--out", str(restored_p),
+                    ]
+                )
+            self.assertEqual(rc_u, 0)
+            rc_tbl = load_table(restored_p, delimiter=";")
+            self.assertEqual(rc_tbl.rows[0]["customer_id"], "CUST-1")
+            self.assertEqual(rc_tbl.rows[0]["full_name"], "José García")
+            self.assertEqual(rc_tbl.rows[1]["full_name"], "Zoë Müller")
+
+            # 5. Pipe-delimited UTF-16 LE BOM cross-table join workflow + '\t' CLI escape
+            p1 = tmp_p / "p_cust.csv"
+            p2 = tmp_p / "p_ord.csv"
+            p1.write_bytes((b"\xff\xfe" + "customer_id|full_name\nCUST-9|Aarav Rao\n".encode("utf-16-le")))
+            p2.write_bytes((b"\xff\xfe" + "order_id|customer_id\nO-1|CUST-9\n".encode("utf-16-le")))
+            p_out = tmp_p / "masked_pipe"
+            with redirect_stdout(io.StringIO()):
+                rc_pm = cli.main(["mask", str(p1), str(p2), "--delimiter", "|", "--keys", "customer_id", "--salt", "ps", "--out", str(p_out)])
+                rc_pv = cli.main(["verify", "--source", str(p1), str(p2), "--masked", str(p_out), "--delimiter", "|", "--keys", "customer_id"])
+            self.assertEqual(rc_pm, 0)
+            self.assertEqual(rc_pv, 0)
+            mp1 = load_table(p_out / "p_cust.csv", delimiter="|")
+            mp2 = load_table(p_out / "p_ord.csv", delimiter="|")
+            self.assertEqual(mp1.rows[0]["customer_id"], mp2.rows[0]["customer_id"])
+
+            # Verify CLI '--delimiter \t' escape parses tab-delimited .csv cleanly
+            tab_csv = tmp_p / "tab_named_csv.csv"
+            tab_csv.write_text("customer_id\tfull_name\nCUST-7\tPriya Nair\n", encoding="utf-8")
+            ts_out = io.StringIO()
+            with redirect_stdout(ts_out):
+                rc_ts = cli.main(["scan", str(tab_csv), "--delimiter", r"\t"])
+            self.assertEqual(rc_ts, 0)
+            self.assertIn("full_name", ts_out.getvalue())
+
+
+
+    def test_023_explicit_utf8_bom_utf16_cp1252_latin1_and_conflicts_cli_and_api(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_p = Path(tmp)
+            csv_body = (
+                "customer_id,full_name,email\n"
+                "CUST-1,José García,jose.garcia@demo.example\n"
+                "CUST-2,Zoë Müller,zoe.muller@demo.example\n"
+            )
+            utf8_bom_p = tmp_p / "bom_utf8.csv"
+            utf8_bom_p.write_bytes(b"\xef\xbb\xbf" + csv_body.encode("utf-8"))
+
+            # 1. Python API: UTF-8 BOM with None, explicit 'utf-8', and explicit 'utf-8-sig'
+            for enc in (None, "utf-8", "utf-8-sig"):
+                tbl = load_table(utf8_bom_p, encoding=enc)
+                self.assertEqual(tbl.columns, ["customer_id", "full_name", "email"], msg=f"enc={enc!r}")
+                self.assertFalse(tbl.columns[0].startswith("\ufeff"))
+                self.assertEqual(tbl.rows[0]["customer_id"], "CUST-1")
+                self.assertEqual(tbl.rows[0]["full_name"], "José García")
+
+            # 2. CLI: UTF-8 BOM across scan, mask, verify with no flag, --encoding utf-8, --encoding utf-8-sig
+            for tag, enc_flags in [
+                ("auto", []),
+                ("utf8", ["--encoding", "utf-8"]),
+                ("utf8sig", ["--encoding", "utf-8-sig"]),
+            ]:
+                out_dir = tmp_p / f"out_{tag}"
+                vault_p = tmp_p / f"vault_{tag}.json"
+                rest_p = tmp_p / f"restored_{tag}.csv"
+
+                s_out = io.StringIO()
+                with redirect_stdout(s_out):
+                    rc_s = cli.main(["scan", str(utf8_bom_p), "--keys", "customer_id", *enc_flags])
+                self.assertEqual(rc_s, 0, msg=tag)
+                self.assertIn("customer_id", s_out.getvalue())
+                self.assertNotIn("\ufeff", s_out.getvalue())
+
+                m_out = io.StringIO()
+                with redirect_stdout(m_out):
+                    rc_m = cli.main(
+                        [
+                            "mask", str(utf8_bom_p),
+                            "--keys", "customer_id",
+                            "--salt", "bom-cli-salt",
+                            "--out", str(out_dir),
+                            "--vault", str(vault_p),
+                            *enc_flags,
+                        ]
+                    )
+                self.assertEqual(rc_m, 0, msg=tag)
+                self.assertIn("PASS", m_out.getvalue())
+
+                m_tbl = load_table(out_dir / "bom_utf8.csv")
+                self.assertEqual(m_tbl.columns, ["customer_id", "full_name", "email"])
+                self.assertNotEqual(m_tbl.rows[0]["customer_id"], "CUST-1")
+
+                v_out = io.StringIO()
+                with redirect_stdout(v_out):
+                    rc_v = cli.main(
+                        [
+                            "verify",
+                            "--source", str(utf8_bom_p),
+                            "--masked", str(out_dir / "bom_utf8.csv"),
+                            "--keys", "customer_id",
+                            *enc_flags,
+                        ]
+                    )
+                self.assertEqual(rc_v, 0, msg=tag)
+                self.assertIn("PASS:", v_out.getvalue())
+
+                with redirect_stdout(io.StringIO()):
+                    rc_u = cli.main(
+                        ["unmask", str(out_dir / "bom_utf8.csv"), "--vault", str(vault_p), "--out", str(rest_p)]
+                    )
+                self.assertEqual(rc_u, 0, msg=tag)
+                self.assertEqual(load_table(rest_p).rows[0]["customer_id"], "CUST-1")
+
+            # 3. UTF-16 LE & BE with BOM via CLI (auto and explicit)
+            for label, bom, codec in [
+                ("le", b"\xff\xfe", "utf-16-le"),
+                ("be", b"\xfe\xff", "utf-16-be"),
+            ]:
+                p16 = tmp_p / f"u16_{label}.csv"
+                p16.write_bytes(bom + csv_body.encode(codec))
+                out16 = tmp_p / f"out_u16_{label}"
+                with redirect_stdout(io.StringIO()):
+                    rc_auto = cli.main(["mask", str(p16), "--keys", "customer_id", "--salt", "u16", "--out", str(out16)])
+                    rc_exp = cli.main(["verify", "--source", str(p16), "--masked", str(out16 / p16.name), "--keys", "customer_id", "--encoding", codec])
+                    rc_gen = cli.main(["scan", str(p16), "--encoding", "utf-16"])
+                self.assertEqual(rc_auto, 0)
+                self.assertEqual(rc_exp, 0)
+                self.assertEqual(rc_gen, 0)
+                self.assertEqual(load_table(out16 / p16.name).columns, ["customer_id", "full_name", "email"])
+
+            # 4. Explicit CP1252 and Latin-1 via CLI (scan -> mask -> verify -> unmask)
+            for codec, note_char in [("cp1252", "€150"), ("latin-1", "Québec")]:
+                p_leg = tmp_p / f"leg_{codec}.csv"
+                p_leg.write_bytes(
+                    f"customer_id,full_name,email,city\nCUST-1,Françoise Renée,f@demo.example,{note_char}\n".encode(codec)
+                )
+                out_leg = tmp_p / f"out_{codec}"
+                v_leg = tmp_p / f"vault_{codec}.json"
+                r_leg = tmp_p / f"rest_{codec}.csv"
+                with redirect_stdout(io.StringIO()):
+                    self.assertEqual(cli.main(["scan", str(p_leg), "--encoding", codec]), 0)
+                    self.assertEqual(
+                        cli.main(["mask", str(p_leg), "--encoding", codec, "--keys", "customer_id", "--salt", "ls", "--out", str(out_leg), "--vault", str(v_leg)]),
+                        0,
+                    )
+                    self.assertEqual(
+                        cli.main(["verify", "--source", str(p_leg), "--masked", str(out_leg / p_leg.name), "--encoding", codec, "--keys", "customer_id"]),
+                        0,
+                    )
+                    self.assertEqual(
+                        cli.main(["unmask", str(out_leg / p_leg.name), "--vault", str(v_leg), "--out", str(r_leg)]),
+                        0,
+                    )
+                restored_leg = load_table(r_leg)
+                self.assertEqual(restored_leg.rows[0]["full_name"], "Françoise Renée")
+                self.assertEqual(restored_leg.rows[0]["city"], note_char)
+
+            # 5. Conflicting BOM / encoding pairs MUST fail with clear privacy-safe errors
+            u16_le_p = tmp_p / "u16_le.csv"
+            u16_be_p = tmp_p / "u16_be.csv"
+            u8_plain_p = tmp_p / "u8_plain.csv"
+            u8_plain_p.write_text(csv_body, encoding="utf-8")
+
+            conflicts = [
+                (u16_le_p, "utf-8"),
+                (u16_le_p, "utf-16-be"),
+                (u16_le_p, "cp1252"),
+                (u16_be_p, "utf-16-le"),
+                (utf8_bom_p, "utf-16"),
+                (utf8_bom_p, "utf-16-le"),
+                (u8_plain_p, "utf-16"),
+            ]
+            for fp, bad_enc in conflicts:
+                with self.assertRaises(CSVIntegrityError, msg=f"{fp.name} with {bad_enc}") as ctx:
+                    load_table(fp, encoding=bad_enc)
+                err_msg = str(ctx.exception)
+                self.assertNotIn("José", err_msg)
+                self.assertNotIn("jose.garcia@demo.example", err_msg)
+
+            # BOM-only UTF-8 file behaves cleanly as empty table
+            bom_only = tmp_p / "bom_only.csv"
+            bom_only.write_bytes(b"\xef\xbb\xbf")
+            t_bo = load_table(bom_only, encoding="utf-8")
+            self.assertEqual(t_bo.columns, [])
+            self.assertEqual(t_bo.rows, [])
+
+    def test_023_padded_headers_detected_while_preserving_exact_names(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_p = Path(tmp)
+            padded_p = tmp_p / "padded_headers.csv"
+            # Use non-regex values in email/phone_number to prove HEADER detection (not just content regex) triggers,
+            # plus mixed case, NON_PERSON_NAME_RE (' product_name '), and coexisting 'email' + ' email '
+            padded_p.write_text(
+                "customer_id, email , customer_name , phone_number ,  EMAIL  , product_name ,email\n"
+                "CUST-1,placeholder-mail-1,Ananya Sharma,ext-101,placeholder-mail-2,Widget Pro,raw@demo.example\n"
+                "CUST-2,placeholder-mail-3,Vikram Patel,ext-202,placeholder-mail-4,Widget Max,raw2@demo.example\n",
+                encoding="utf-8",
+            )
+            tbl = load_table(padded_p)
+            expected_cols = [
+                "customer_id",
+                " email ",
+                " customer_name ",
+                " phone_number ",
+                "  EMAIL  ",
+                " product_name ",
+                "email",
+            ]
+            self.assertEqual(tbl.columns, expected_cols)
+
+            scan = scan_table(tbl, explicit_keys=["customer_id"])
+            by_col = {f.column: f.category for f in scan.findings}
+            self.assertEqual(by_col["customer_id"], "key")
+            self.assertEqual(by_col[" email "], "email")
+            self.assertEqual(by_col[" customer_name "], "person_name")
+            self.assertEqual(by_col[" phone_number "], "phone")
+            self.assertEqual(by_col["  EMAIL  "], "email")
+            self.assertEqual(by_col["email"], "email")
+            self.assertNotIn(" product_name ", by_col)
+            # Ensure no duplicate findings for any column
+            self.assertEqual(len(scan.findings), len(by_col))
+
+            # Full CLI mask + verify + unmask retains exact original padded headers in output
+            out_dir = tmp_p / "masked_padded"
+            vault_p = tmp_p / "padded_vault.json"
+            rest_p = tmp_p / "restored_padded.csv"
+            with redirect_stdout(io.StringIO()):
+                rc_m = cli.main(
+                    [
+                        "mask", str(padded_p),
+                        "--keys", "customer_id",
+                        "--salt", "pad-salt",
+                        "--out", str(out_dir),
+                        "--vault", str(vault_p),
+                    ]
+                )
+                rc_v = cli.main(
+                    [
+                        "verify",
+                        "--source", str(padded_p),
+                        "--masked", str(out_dir / "padded_headers.csv"),
+                        "--keys", "customer_id",
+                    ]
+                )
+                rc_u = cli.main(
+                    ["unmask", str(out_dir / "padded_headers.csv"), "--vault", str(vault_p), "--out", str(rest_p)]
+                )
+            self.assertEqual(rc_m, 0)
+            self.assertEqual(rc_v, 0)
+            self.assertEqual(rc_u, 0)
+
+            masked_tbl = load_table(out_dir / "padded_headers.csv")
+            self.assertEqual(masked_tbl.columns, expected_cols)
+            self.assertNotEqual(masked_tbl.rows[0][" email "], "placeholder-mail-1")
+            self.assertNotEqual(masked_tbl.rows[0][" customer_name "], "Ananya Sharma")
+            self.assertNotEqual(masked_tbl.rows[0][" phone_number "], "ext-101")
+            self.assertNotEqual(masked_tbl.rows[0]["  EMAIL  "], "placeholder-mail-2")
+            self.assertEqual(masked_tbl.rows[0][" product_name "], "Widget Pro")
+
+            restored_tbl = load_table(rest_p)
+            self.assertEqual(restored_tbl.columns, expected_cols)
+            self.assertEqual(restored_tbl.rows[0][" customer_name "], "Ananya Sharma")
+            self.assertEqual(restored_tbl.rows[0][" phone_number "], "ext-101")
+
+    def test_023_public_api_surface_and_doc_delimiter_examples(self):
+        # CSVIntegrityError is publicly exported; low-level csv_io helpers stay internal
+        self.assertTrue(hasattr(safe_table, "CSVIntegrityError"))
+        self.assertIn("CSVIntegrityError", safe_table.__all__)
+        for internal_fn in (
+            "read_delimited_table",
+            "write_delimited_table",
+            "validate_delimiter",
+            "validate_encoding",
+        ):
+            self.assertFalse(hasattr(safe_table, internal_fn), msg=f"{internal_fn} should not be root-exported")
+            self.assertNotIn(internal_fn, safe_table.__all__)
+
+        # Docs must not contain broken escaped pipe delimiter example
+        usage_txt = (self.examples_dir.parent / "docs" / "USAGE.md").read_text(encoding="utf-8")
+        self.assertNotIn("--delimiter '\\|'", usage_txt)
+        self.assertIn("--delimiter '|'", usage_txt)
+
+
+
+    def test_023_utf8_bom_rejected_with_incompatible_explicit_codecs_api_and_cli(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_p = Path(tmp)
+            secret_name = "CONFIDENTIAL_PERSON_4411"
+            secret_email = "private.bom.user@secret.example"
+            utf8_bom_p = tmp_p / "utf8_bom_sensitive.csv"
+            utf8_bom_p.write_bytes(
+                b"\xef\xbb\xbf"
+                + f"customer_id,full_name,email\nCUST-1,{secret_name},{secret_email}\n".encode("utf-8")
+            )
+
+            # 1. Python API: UTF-8 BOM with cp1252, latin-1, and ascii must raise actionable, privacy-safe CSVIntegrityError
+            for bad_enc in ("cp1252", "latin-1", "iso-8859-1", "ascii"):
+                with self.assertRaises(CSVIntegrityError, msg=f"API encoding={bad_enc}") as ctx:
+                    load_table(utf8_bom_p, encoding=bad_enc)
+                msg = str(ctx.exception)
+                self.assertIn("UTF-8 BOM", msg)
+                self.assertIn(bad_enc, msg)
+                self.assertIn("--encoding utf-8", msg)
+                self.assertNotIn(secret_name, msg)
+                self.assertNotIn(secret_email, msg)
+
+            # 2. CLI: scan, mask, verify, and unmask must reject UTF-8 BOM with --encoding cp1252 / latin-1 (exit 2)
+            out_dir = tmp_p / "should_not_be_created"
+            vault_p = tmp_p / "dummy_vault.json"
+            vault_p.write_text('{"version": "1.0", "reverse_map": {}}', encoding="utf-8")
+
+            # Prepare a valid masked UTF-8 file to test verify source-encoding conflict too
+            valid_masked = tmp_p / "valid_masked.csv"
+            valid_masked.write_text("customer_id,full_name,email\nCUST-AAAA11,Maya Mehta,user_1111aaaa@example.invalid\n", encoding="utf-8")
+
+            for bad_enc in ("cp1252", "latin-1"):
+                cli_cases = [
+                    ("scan", ["scan", str(utf8_bom_p), "--encoding", bad_enc]),
+                    ("mask", ["mask", str(utf8_bom_p), "--encoding", bad_enc, "--out", str(out_dir)]),
+                    ("verify", ["verify", "--source", str(utf8_bom_p), "--masked", str(valid_masked), "--encoding", bad_enc]),
+                    ("unmask", ["unmask", str(utf8_bom_p), "--encoding", bad_enc, "--vault", str(vault_p), "--out", str(tmp_p / "restored.csv")]),
+                ]
+                for cmd_name, argv in cli_cases:
+                    out_buf, err_buf = io.StringIO(), io.StringIO()
+                    with redirect_stdout(out_buf), redirect_stderr(err_buf):
+                        rc = cli.main(argv)
+                    self.assertEqual(rc, 2, msg=f"{cmd_name} with {bad_enc}")
+                    err_txt = err_buf.getvalue()
+                    self.assertIn("UTF-8 BOM", err_txt, msg=f"{cmd_name} with {bad_enc}")
+                    self.assertIn(bad_enc, err_txt, msg=f"{cmd_name} with {bad_enc}")
+                    self.assertIn("--encoding utf-8", err_txt, msg=f"{cmd_name} with {bad_enc}")
+                    self.assertNotIn(secret_name, err_txt)
+                    self.assertNotIn(secret_email, err_txt)
+                    self.assertNotIn(secret_name, out_buf.getvalue())
+                    self.assertNotIn(secret_email, out_buf.getvalue())
+
+            self.assertFalse(out_dir.exists())
+
+            # 3. Verify matching UTF-8 BOM + utf-8 / utf-8-sig and UTF-32 BOM + utf-32 / utf-32-le still succeed
+            self.assertEqual(load_table(utf8_bom_p, encoding="utf-8").columns, ["customer_id", "full_name", "email"])
+            self.assertEqual(load_table(utf8_bom_p, encoding="utf-8-sig").columns, ["customer_id", "full_name", "email"])
+
+            utf32_p = tmp_p / "u32_le.csv"
+            utf32_p.write_bytes(b"\xff\xfe\x00\x00" + "customer_id,email\nCUST-1,a@demo.example\n".encode("utf-32-le"))
+            self.assertEqual(load_table(utf32_p, encoding="utf-32").columns, ["customer_id", "email"])
+            self.assertEqual(load_table(utf32_p, encoding="utf-32-le").columns, ["customer_id", "email"])
+            with self.assertRaises(CSVIntegrityError):
+                load_table(utf32_p, encoding="utf-32-be")
 
 
 if __name__ == "__main__":

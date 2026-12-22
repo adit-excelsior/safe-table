@@ -2,6 +2,19 @@
 
 All notable changes to `safe-table` will be documented in this file.
 
+## [0.2.3] - 2026-12-23
+### Fixed
+- **Streaming strict CSV/TSV encoding handling (`safe_table/csv_io.py`):** Replaced full-file buffering with BOM inspection on the first 4 bytes and streaming `io.TextIOWrapper(..., errors="strict", newline="")` fed directly to `csv.reader`. Supports UTF-8 (default when no recognised BOM is present), UTF-8 with BOM (automatically and under explicit `--encoding utf-8` or `--encoding utf-8-sig`), UTF-16 LE/BE with BOM, and explicit legacy overrides (`--encoding cp1252`, `--encoding latin-1`). Rejects conflicting BOM/encoding pairs, invalid bytes, embedded NUL bytes, and unrecognised UTF-32 BOMs with privacy-safe diagnostics.
+- **Explicit CSV/TSV delimiter handling:** Preserved `,` for CSV and tab (`\t`) for TSV by default while adding explicit `--delimiter` support (`;`, `|`, `\t`, or any safe single character) consistently across `scan`, `mask`, `verify`, `unmask`, `policy.json`, and the Python API (`load_table`, `load_tables`, `save_table`, `save_tables`). Ambiguous delimiters are never guessed silently.
+- **Ragged-row rejection (no silent truncation or padding):** Replaced `csv.DictReader` silent truncation/padding with strict row-width verification that stops immediately on short or long rows and reports the file path, logical record number, physical line span (accounting for quoted multiline fields), expected field count, and actual field count without exposing raw cell values or PII.
+- **Duplicate, blank, and padded header handling:** Stopped silently overwriting duplicate CSV/TSV columns or accepting blank/whitespace-only headers. Legitimate header names are preserved verbatim in outputs and join keys, while header-based PII detection normalises surrounding whitespace internally so padded headers (such as `" email "`, `" customer_name "`, `" phone_number "`) are still detected accurately.
+- **Strict malformed-quoting detection:** Enabled Python stdlib `csv.reader(..., strict=True)` so unclosed quoted fields, unescaped quotes inside quoted values, and trailing characters after closing quotes fail safely with privacy-safe diagnostics while properly handling quoted commas, escaped quotes (`""`), quoted multiline fields, CRLF/LF line endings, and empty/trailing fields.
+
+### Added
+- **Shared CSV/TSV integrity layer (`safe_table/csv_io.py`):** Exported `CSVIntegrityError` from `safe_table` (keeping low-level reader/writer/validator helpers internal to `safe_table.csv_io`), plus optional `delimiter` and `encoding` fields on `TableData`.
+- **Consistent CLI and policy options:** Added `--delimiter` and `--encoding` to `scan`, `mask`, `verify`, and `unmask` (plus `--masked-encoding` on `verify`, and `"delimiter"`, `"encoding"`, `"masked_encoding"` keys in `policy.json`). Masked and unmasked CSV/TSV outputs preserve the active delimiter and write strict UTF-8.
+- **Comprehensive CSV/TSV regression test suite:** Added end-to-end tests across `scan`, `mask`, `verify`, `unmask`, and cross-table joins covering UTF-8/BOM/UTF-16/CP1252/Latin-1/invalid encodings, comma/tab/semicolon/pipe/invalid delimiters, short/long ragged rows, multiline quoted fields, embedded commas and escaped quotes, duplicate/blank headers, malformed quoting, CRLF/LF endings, empty/trailing fields, diagnostic privacy, and `0.2.2` compatibility.
+
 ## [0.2.2] - 2026-12-22
 ### Fixed
 - **Decimal precision for financial jitter (`safe_table/numeric.py` and `safe_table/engine.py`):** Replaced binary `float` arithmetic in numeric jitter with Python standard-library `decimal.Decimal` inside an isolated `localcontext()` using explicit `ROUND_HALF_EVEN` (banker's rounding), eliminating binary floating-point drift on monetary values and high-precision decimals while keeping HMAC-SHA256 deterministic seeding compatible.

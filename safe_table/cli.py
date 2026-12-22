@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Dict, List, Optional
 
 from . import __version__
+from .csv_io import validate_delimiter, validate_encoding
 from .detector import scan_table
 from .engine import MaskConfig, MaskingEngine, unmask_rows, verify_no_leaks
 from .io_utils import (
@@ -42,10 +43,29 @@ def _parse_jitter_args(items: List[str]) -> Dict[str, float]:
     return out
 
 
-def _load_all_tables(paths: List[Path], sheets: Optional[List[str]] = None):
+def _parse_delimiter_arg(raw: Optional[str]) -> Optional[str]:
+    if raw is None:
+        return None
+    if raw == r"\t":
+        return "\t"
+    return validate_delimiter(raw)
+
+
+def _parse_encoding_arg(raw: Optional[str]) -> Optional[str]:
+    if raw is None:
+        return None
+    return validate_encoding(raw)
+
+
+def _load_all_tables(
+    paths: List[Path],
+    sheets: Optional[List[str]] = None,
+    delimiter: Optional[str] = None,
+    encoding: Optional[str] = None,
+):
     tables = []
     for p in paths:
-        tables.extend(load_tables(p, sheets=sheets))
+        tables.extend(load_tables(p, sheets=sheets, delimiter=delimiter, encoding=encoding))
     return tables
 
 
@@ -74,7 +94,9 @@ def _cmd_scan(args: argparse.Namespace) -> int:
         return 2
 
     selected_sheets = _parse_csv_arg(args.sheets) if args.sheets else None
-    tables = _load_all_tables(paths, sheets=selected_sheets)
+    delimiter = _parse_delimiter_arg(args.delimiter)
+    encoding = _parse_encoding_arg(args.encoding)
+    tables = _load_all_tables(paths, sheets=selected_sheets, delimiter=delimiter, encoding=encoding)
     explicit_keys = _parse_csv_arg(args.keys) if args.keys else []
     shared_keys = infer_shared_keys(tables)
     effective_keys = sorted(set(explicit_keys) | set(shared_keys))
@@ -103,7 +125,12 @@ def _cmd_scan(args: argparse.Namespace) -> int:
     if shared_keys:
         print(f"Suggested shared join keys (--keys): {','.join(shared_keys)}")
         sample_files = " ".join(str(p) for p in paths)
-        print(f"Suggested command: safe-table mask {sample_files} --keys {','.join(shared_keys)} --out masked/")
+        extra_flags = ""
+        if args.delimiter is not None:
+            extra_flags += f" --delimiter {args.delimiter!r}"
+        if encoding is not None:
+            extra_flags += f" --encoding {encoding}"
+        print(f"Suggested command: safe-table mask {sample_files} --keys {','.join(shared_keys)}{extra_flags} --out masked/")
 
     if args.fail_on_pii and any(
         f.recommended_action in {"pseudonymize", "scrub_text"}
@@ -125,7 +152,11 @@ def _cmd_mask(args: argparse.Namespace) -> int:
         cfg_data = json.loads(Path(args.config).read_text(encoding="utf-8"))
 
     selected_sheets = _parse_csv_arg(args.sheets) if args.sheets else (list(cfg_data.get("sheets", [])) or None)
-    tables = _load_all_tables(paths, sheets=selected_sheets)
+    raw_delim = args.delimiter if args.delimiter is not None else cfg_data.get("delimiter")
+    raw_enc = args.encoding if args.encoding is not None else cfg_data.get("encoding")
+    delimiter = _parse_delimiter_arg(raw_delim if raw_delim is None else str(raw_delim))
+    encoding = _parse_encoding_arg(raw_enc if raw_enc is None else str(raw_enc))
+    tables = _load_all_tables(paths, sheets=selected_sheets, delimiter=delimiter, encoding=encoding)
 
     keys = _parse_csv_arg(args.keys) if args.keys else list(cfg_data.get("keys", []))
     if not keys and not args.no_auto_keys:
@@ -181,7 +212,7 @@ def _cmd_mask(args: argparse.Namespace) -> int:
     result = engine.process_tables(tables)
 
     out_dir = Path(args.out)
-    written_files = save_tables(result.masked_tables, out_dir)
+    written_files = save_tables(result.masked_tables, out_dir, delimiter=delimiter)
 
     if args.vault:
         _write_vault_file(Path(args.vault), result.vault)
@@ -256,7 +287,9 @@ def _cmd_unmask(args: argparse.Namespace) -> int:
     vault = json.loads(Path(args.vault).read_text(encoding="utf-8"))
     src_path = Path(args.file)
     selected_sheets = _parse_csv_arg(args.sheets) if args.sheets else None
-    tables = load_tables(src_path, sheets=selected_sheets)
+    delimiter = _parse_delimiter_arg(args.delimiter)
+    encoding = _parse_encoding_arg(args.encoding)
+    tables = load_tables(src_path, sheets=selected_sheets, delimiter=delimiter, encoding=encoding)
     cols = _parse_csv_arg(args.columns) if args.columns else None
     dest = Path(args.out)
 
@@ -278,7 +311,7 @@ def _cmd_unmask(args: argparse.Namespace) -> int:
             f"in '{src_path.name}' -> {dest}"
         )
     else:
-        save_table(restored_tables[0], dest)
+        save_table(restored_tables[0], dest, delimiter=delimiter)
         print(f"Unmasked {total_replacements} token replacement(s) in '{src_path.name}' -> {dest}")
     return 0
 
@@ -297,8 +330,14 @@ def _cmd_verify(args: argparse.Namespace) -> int:
         cfg_data = json.loads(Path(args.config).read_text(encoding="utf-8"))
 
     selected_sheets = _parse_csv_arg(args.sheets) if args.sheets else (list(cfg_data.get("sheets", [])) or None)
-    src_tables = _load_all_tables(src_paths, sheets=selected_sheets)
-    msk_tables = _load_all_tables(msk_paths, sheets=selected_sheets)
+    raw_delim = args.delimiter if args.delimiter is not None else cfg_data.get("delimiter")
+    raw_src_enc = args.encoding if args.encoding is not None else cfg_data.get("encoding")
+    raw_msk_enc = args.masked_encoding if args.masked_encoding is not None else cfg_data.get("masked_encoding")
+    delimiter = _parse_delimiter_arg(raw_delim if raw_delim is None else str(raw_delim))
+    src_encoding = _parse_encoding_arg(raw_src_enc if raw_src_enc is None else str(raw_src_enc))
+    msk_encoding = _parse_encoding_arg(raw_msk_enc if raw_msk_enc is None else str(raw_msk_enc))
+    src_tables = _load_all_tables(src_paths, sheets=selected_sheets, delimiter=delimiter, encoding=src_encoding)
+    msk_tables = _load_all_tables(msk_paths, sheets=selected_sheets, delimiter=delimiter, encoding=msk_encoding)
 
     keys = _parse_csv_arg(args.keys) if args.keys else list(cfg_data.get("keys", []))
     if not keys and not args.no_auto_keys:
@@ -369,6 +408,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_scan.add_argument("files", nargs="+", help="Files or directories to scan")
     p_scan.add_argument("--keys", default="", help="Comma-separated join key columns")
     p_scan.add_argument("--sheets", default="", help="Comma-separated worksheet names to include for .xlsx files")
+    p_scan.add_argument("--delimiter", default=None, help="Explicit single-character delimiter for CSV/TSV files (e.g., ';', '|', '\\t'; default ',' for CSV, tab for TSV)")
+    p_scan.add_argument("--encoding", default=None, help="Explicit text encoding override for CSV/TSV files (e.g., cp1252, latin-1; default strict UTF-8 with UTF-8/UTF-16 BOM support)")
     p_scan.add_argument("--format", choices=["text", "json"], default="text", help="Output format")
     p_scan.add_argument("--fail-on-pii", action="store_true", help="Exit with code 1 if PII is detected (for CI gates)")
     p_scan.set_defaults(func=_cmd_scan)
@@ -378,6 +419,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_mask.add_argument("--out", required=True, help="Output directory for masked tables/workbooks")
     p_mask.add_argument("--keys", default="", help="Comma-separated join keys to pseudonymize consistently across tables/sheets")
     p_mask.add_argument("--sheets", default="", help="Comma-separated worksheet names to include for .xlsx files")
+    p_mask.add_argument("--delimiter", default=None, help="Explicit single-character delimiter for CSV/TSV files (e.g., ';', '|', '\\t'; default ',' for CSV, tab for TSV)")
+    p_mask.add_argument("--encoding", default=None, help="Explicit text encoding override for CSV/TSV input files (e.g., cp1252, latin-1; default strict UTF-8 with UTF-8/UTF-16 BOM support; outputs are written in UTF-8)")
     p_mask.add_argument("--no-auto-keys", action="store_true", help="Disable automatic inference of shared join keys")
     p_mask.add_argument("--mask", default="", help="Extra comma-separated columns to force-pseudonymize")
     p_mask.add_argument("--keep", default="", help="Comma-separated columns to keep untouched")
@@ -400,6 +443,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_unmask.add_argument("--out", required=True, help="Output file path")
     p_unmask.add_argument("--columns", default="", help="Optional comma-separated subset of columns to unmask")
     p_unmask.add_argument("--sheets", default="", help="Optional comma-separated worksheet names for .xlsx files")
+    p_unmask.add_argument("--delimiter", default=None, help="Explicit single-character delimiter for CSV/TSV files (e.g., ';', '|', '\\t'; default ',' for CSV, tab for TSV)")
+    p_unmask.add_argument("--encoding", default=None, help="Explicit text encoding override for CSV/TSV input file (e.g., cp1252, latin-1; default strict UTF-8 with UTF-8/UTF-16 BOM support; output is written in UTF-8)")
     p_unmask.set_defaults(func=_cmd_unmask)
 
     p_verify = sub.add_parser("verify", help="Verify masked outputs contain no verbatim residual matches from inspected source columns")
@@ -411,6 +456,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_verify.add_argument("--keep", default="", help="Comma-separated columns intentionally kept untouched")
     p_verify.add_argument("--scrub", default="", help="Extra free-text columns to include in verification")
     p_verify.add_argument("--sheets", default="", help="Comma-separated worksheet names to verify for .xlsx files")
+    p_verify.add_argument("--delimiter", default=None, help="Explicit single-character delimiter for CSV/TSV source and masked files (e.g., ';', '|', '\\t')")
+    p_verify.add_argument("--encoding", default=None, help="Explicit text encoding override for CSV/TSV source files (e.g., cp1252, latin-1; default strict UTF-8 with UTF-8/UTF-16 BOM support)")
+    p_verify.add_argument("--masked-encoding", default=None, help="Explicit text encoding override for CSV/TSV masked files (default strict UTF-8 with UTF-8/UTF-16 BOM support)")
     p_verify.add_argument("--config", default=None, help="Optional JSON policy file matching your mask run")
     p_verify.set_defaults(func=_cmd_verify)
 

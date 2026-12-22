@@ -1,11 +1,17 @@
 """Zero-dependency readers and writers for CSV, TSV, JSON, JSONL, and multi-sheet XLSX tables."""
 
-import csv
 import json
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from .csv_io import (
+    read_delimited_table,
+    resolve_delimiter,
+    validate_delimiter,
+    validate_encoding,
+    write_delimited_table,
+)
 from .xlsx_io import read_xlsx_sheets, write_xlsx_sheets
 
 
@@ -18,6 +24,8 @@ class TableData:
     rows: List[Dict[str, str]]
     sheet_name: Optional[str] = None
     workbook_name: Optional[str] = None
+    delimiter: Optional[str] = None
+    encoding: Optional[str] = None
 
 
 def detect_format(path: Path) -> str:
@@ -43,12 +51,22 @@ def _stringify(value: Any) -> str:
     return str(value)
 
 
-def load_tables(path: Path, sheets: Optional[List[str]] = None) -> List[TableData]:
+def load_tables(
+    path: Path,
+    sheets: Optional[List[str]] = None,
+    delimiter: Optional[str] = None,
+    encoding: Optional[str] = None,
+) -> List[TableData]:
     """
     Load one or more tables from a file.
     For .xlsx workbooks, returns one TableData per worksheet (filtered by `sheets` if provided).
     For CSV, TSV, JSON, and JSONL files, returns a 1-element list.
     """
+    if delimiter is not None:
+        validate_delimiter(delimiter)
+    if encoding is not None:
+        validate_encoding(encoding)
+
     fmt = detect_format(path)
     if fmt == "xlsx":
         parsed_sheets = read_xlsx_sheets(path, selected_sheets=sheets)
@@ -66,10 +84,20 @@ def load_tables(path: Path, sheets: Optional[List[str]] = None) -> List[TableDat
                 )
             )
         return out
-    return [load_table(path)]
+    return [load_table(path, delimiter=delimiter, encoding=encoding)]
 
 
-def load_table(path: Path, sheet: Optional[str] = None) -> TableData:
+def load_table(
+    path: Path,
+    sheet: Optional[str] = None,
+    delimiter: Optional[str] = None,
+    encoding: Optional[str] = None,
+) -> TableData:
+    if delimiter is not None:
+        validate_delimiter(delimiter)
+    if encoding is not None:
+        validate_encoding(encoding)
+
     fmt = detect_format(path)
     if fmt == "xlsx":
         tables = load_tables(path, sheets=[sheet] if sheet else None)
@@ -79,15 +107,16 @@ def load_table(path: Path, sheet: Optional[str] = None) -> TableData:
 
     columns: List[str] = []
     rows: List[Dict[str, str]] = []
+    resolved_delim: Optional[str] = None
+    effective_enc: Optional[str] = None
 
     if fmt in {"csv", "tsv"}:
-        delimiter = "\t" if fmt == "tsv" else ","
-        with path.open("r", encoding="utf-8-sig", newline="") as fh:
-            reader = csv.DictReader(fh, delimiter=delimiter)
-            columns = list(reader.fieldnames or [])
-            for raw in reader:
-                row = {col: _stringify(raw.get(col, "")) for col in columns}
-                rows.append(row)
+        columns, rows, resolved_delim, effective_enc = read_delimited_table(
+            path,
+            fmt=fmt,
+            delimiter=delimiter,
+            encoding=encoding,
+        )
     elif fmt == "json":
         data = json.loads(path.read_text(encoding="utf-8-sig"))
         if not isinstance(data, list):
@@ -126,10 +155,23 @@ def load_table(path: Path, sheet: Optional[str] = None) -> TableData:
         for item in raw_items:
             rows.append({c: _stringify(item.get(c, "")) for c in columns})
 
-    return TableData(name=path.name, path=path, fmt=fmt, columns=columns, rows=rows)
+    return TableData(
+        name=path.name,
+        path=path,
+        fmt=fmt,
+        columns=columns,
+        rows=rows,
+        delimiter=resolved_delim,
+        encoding=effective_enc,
+    )
 
 
-def save_table(table: TableData, dest: Path) -> None:
+def save_table(
+    table: TableData,
+    dest: Path,
+    delimiter: Optional[str] = None,
+    encoding: str = "utf-8",
+) -> None:
     dest.parent.mkdir(parents=True, exist_ok=True)
     fmt = detect_format(dest) if dest.suffix else table.fmt
 
@@ -137,12 +179,19 @@ def save_table(table: TableData, dest: Path) -> None:
         s_name = table.sheet_name or "Sheet1"
         write_xlsx_sheets(dest, [(s_name, table.columns, table.rows)])
     elif fmt in {"csv", "tsv"}:
-        delimiter = "\t" if fmt == "tsv" else ","
-        with dest.open("w", encoding="utf-8", newline="") as fh:
-            writer = csv.DictWriter(fh, fieldnames=table.columns, delimiter=delimiter)
-            writer.writeheader()
-            for row in table.rows:
-                writer.writerow({c: row.get(c, "") for c in table.columns})
+        if delimiter is not None:
+            out_delim = validate_delimiter(delimiter)
+        elif table.delimiter is not None and (not dest.suffix or fmt == table.fmt):
+            out_delim = validate_delimiter(table.delimiter)
+        else:
+            out_delim = resolve_delimiter(fmt)
+        write_delimited_table(
+            dest,
+            table.columns,
+            table.rows,
+            delimiter=out_delim,
+            encoding=encoding,
+        )
     elif fmt == "json":
         dest.write_text(json.dumps(table.rows, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     elif fmt == "jsonl":
@@ -150,7 +199,12 @@ def save_table(table: TableData, dest: Path) -> None:
         dest.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
 
 
-def save_tables(tables: List[TableData], out_dir: Path) -> List[Path]:
+def save_tables(
+    tables: List[TableData],
+    out_dir: Path,
+    delimiter: Optional[str] = None,
+    encoding: str = "utf-8",
+) -> List[Path]:
     """
     Save tables to `out_dir`, automatically reassembling sheets that belong to the
     same .xlsx workbook into a single multi-sheet Excel file.
@@ -169,7 +223,7 @@ def save_tables(tables: List[TableData], out_dir: Path) -> List[Path]:
             xlsx_groups[wb_name].append(tbl)
         else:
             dest = out_dir / tbl.name
-            save_table(tbl, dest)
+            save_table(tbl, dest, delimiter=delimiter, encoding=encoding)
             written.append(dest)
 
     for wb_name in xlsx_order:
