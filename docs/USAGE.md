@@ -136,6 +136,8 @@ safe-table scan <files_or_dirs...> [options]
 | :--- | :--- | :--- |
 | `--keys COL1,COL2` | auto-inferred | Explicitly mark join key columns to highlight in the scan report |
 | `--sheets TAB1,TAB2` | all sheets | Comma-separated worksheet names to scan inside `.xlsx` workbooks |
+| `--delimiter CHAR` | `,` (CSV) / `\t` (TSV) | Explicit single-character delimiter (e.g., `--delimiter ';'`, `--delimiter '\t'`, or pipe; see Section 4a); never guesses ambiguous delimiters |
+| `--encoding CODEC` | strict UTF-8 (+ BOM) | Explicit text encoding override for legacy CSV/TSV files (e.g., `cp1252`, `latin-1`). UTF-8 BOM and UTF-16 LE/BE BOMs are handled automatically |
 | `--format text \| json` | `text` | Print human-readable table or machine-readable JSON |
 | `--fail-on-pii` | `false` | Exit with code `1` if any column requires pseudonymization or text scrubbing (useful for CI/CD gates) |
 
@@ -154,6 +156,8 @@ safe-table mask <files_or_dirs...> --out <dir> [options]
 | `--out DIR` *(required)* |  -  | Destination directory for masked output files (filenames and formats are preserved) |
 | `--keys COL1,COL2` | auto-inferred | Comma-separated join key columns pseudonymized identically across every table |
 | `--sheets TAB1,TAB2` | all sheets | Comma-separated worksheet names to include from `.xlsx` workbooks |
+| `--delimiter CHAR` | `,` (CSV) / `\t` (TSV) | Explicit single-character delimiter for CSV/TSV inputs and masked outputs (can also be set via `"delimiter"` in `policy.json`) |
+| `--encoding CODEC` | strict UTF-8 (+ BOM) | Explicit text encoding override for CSV/TSV inputs (e.g., `cp1252`, `latin-1`; can also be set via `"encoding"` in `policy.json`). Masked outputs are written in UTF-8 |
 | `--no-auto-keys` | `false` | Disable automatic inference of shared join keys when `--keys` is omitted |
 | `--mask COL1,COL2` |  -  | Force-pseudonymize extra columns that were not auto-detected as PII |
 | `--keep COL1,COL2` |  -  | Explicitly keep columns untouched (overrides auto-detection) |
@@ -189,6 +193,9 @@ safe-table verify --source <file_or_dir...> --masked <file_or_dir...> [options]
 | `--keep COL1,COL2` | - | Columns intentionally kept untouched |
 | `--scrub COL1,COL2` | - | Extra free-text columns to include in verification |
 | `--sheets TAB1,TAB2` | all sheets | Restrict verification to specific worksheets in `.xlsx` workbooks |
+| `--delimiter CHAR` | `,` (CSV) / `\t` (TSV) | Explicit single-character delimiter for both source and masked CSV/TSV files (or `"delimiter"` in `policy.json`) |
+| `--encoding CODEC` | strict UTF-8 (+ BOM) | Explicit text encoding override for source CSV/TSV files (e.g., `cp1252`, `latin-1`; or `"encoding"` in `policy.json`) |
+| `--masked-encoding CODEC` | strict UTF-8 (+ BOM) | Explicit text encoding override for masked CSV/TSV files if they are not UTF-8 (default works automatically for `safe-table mask` outputs) |
 | `--config FILE` | none | Policy JSON file matching your `mask` run |
 
 #### Exit Codes: Successful Masking vs. Successful Verification
@@ -216,8 +223,38 @@ safe-table unmask <masked_file> --vault <vault.json> --out <restored_file> [--co
 | `--out FILE` *(required)* |  -  | Output file path for the restored table |
 | `--columns COL1,COL2` | all columns | Restrict unmasking to a specific subset of columns |
 | `--sheets TAB1,TAB2` | all sheets | Restrict unmasking to specific worksheets in an `.xlsx` workbook |
+| `--delimiter CHAR` | `,` (CSV) / `\t` (TSV) | Explicit single-character delimiter for the masked CSV/TSV file and restored output |
+| `--encoding CODEC` | strict UTF-8 (+ BOM) | Explicit text encoding override if the file being unmasked is not UTF-8 (restored output is written in UTF-8) |
 
 ---
+
+---
+
+## 4a. Working Safely with Real-World CSV & TSV Files
+
+Business exports from Excel, ERP systems, and European CRMs frequently use legacy encodings (CP1252/Windows-1252, Latin-1, UTF-16), semicolon (`;`) or pipe (`|`) delimiters, quoted multiline notes, or contain subtle export bugs such as ragged rows and duplicate headers. `safe-table` validates CSV and TSV files strictly rather than silently dropping, padding, or shifting data:
+
+* **Encoding defaults and overrides:**
+  * Files with a **UTF-8 BOM** or **UTF-16 LE/BE BOM** are decoded automatically and strictly via streaming `io.TextIOWrapper`.
+  * Explicit `--encoding utf-8` and `--encoding utf-8-sig` both strip a leading UTF-8 BOM cleanly so the first header is never polluted with a BOM character. Conflicting BOM/encoding pairs (such as a UTF-8 BOM with `--encoding cp1252` or `--encoding latin-1`, or a UTF-16 BOM with `--encoding utf-8`) fail with a clear, actionable error.
+  * Files without a recognised BOM are decoded as **strict UTF-8**. `safe-table` never guesses legacy encodings or replaces invalid bytes with `?`.
+  * If decoding fails on a Windows or European export, pass `--encoding cp1252` or `--encoding latin-1` explicitly (outputs written by `mask` and `unmask` are standardised to UTF-8):
+    ```bash
+    safe-table scan export_eu.csv --delimiter ';' --encoding cp1252
+    safe-table mask export_eu.csv --delimiter ';' --encoding cp1252 --number-format comma --jitter-amounts 0.05 --out masked/ --vault .safe-table-vault.json
+    safe-table verify --source export_eu.csv --masked masked/export_eu.csv --delimiter ';' --encoding cp1252
+    safe-table unmask masked/export_eu.csv --delimiter ';' --vault .safe-table-vault.json --out restored_eu.csv
+    ```
+* **Delimiters:** `.csv` defaults to `,` and `.tsv` defaults to tab (`\t`). For `;`, `|`, or another single-character delimiter, pass `--delimiter` (for example `--delimiter ';'`, `--delimiter '|'`, or `--delimiter '\t'` for tab on a `.csv` extension) or set `"delimiter": ";"` in `policy.json`. Use the same delimiter setting across `scan`, `mask`, `verify`, and `unmask`:
+  ```bash
+  safe-table scan pipe_export.csv --delimiter '|'
+  safe-table mask pipe_export.csv --delimiter '|' --out masked/
+  ```
+* **Why `safe-table` stops on structural errors (and how to fix them):**
+  * **Ragged rows (too few or too many columns):** `safe-table` stops and reports the file path, logical record number, physical line span (accounting for quoted multiline cells), expected column count, and actual column count without printing raw cell data. Common causes include using the wrong `--delimiter`, unescaped delimiters, or blank lines inside the CSV.
+  * **Duplicate or blank headers:** `safe-table` rejects duplicate column names (reporting exact names and 1-based column positions) and blank/whitespace-only headers rather than silently overwriting a column. Legitimate column names (including surrounding whitespace and original casing) are preserved verbatim in outputs and join keys, while header-based PII detection normalises surrounding whitespace internally so padded headers like `" email "` are still classified accurately.
+  * **Malformed quoting:** Unclosed quotes, unescaped quotes inside quoted fields, or stray characters after a closing quote stop processing with a privacy-safe line diagnostic.
+* **Unsupported cases:** Multi-character delimiters, quote (`"`)/newline/NUL delimiters, UTF-32 without explicit `--encoding utf-32`, UTF-16 without a BOM unless `--encoding utf-16-le`/`utf-16-be` is passed, and embedded NUL bytes are rejected cleanly. Note that Python's stdlib `csv.reader(..., strict=True)` treats bare double quotes inside unquoted cells (such as `24" Monitor`) literally rather than as quote errors.
 
 ---
 
@@ -342,7 +379,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: adit-excelsior/safe-table@v0.2.2
+      - uses: adit-excelsior/safe-table@v0.2.3
         with:
           path: "data/"
           fail-on-pii: "true"
@@ -370,7 +407,7 @@ jobs:
 `unmask` restores pseudonymized entities (IDs, names, emails, companies, phones, IPs). Numeric jitter (`--jitter`) and date shifts (`--shift-dates`) are intentionally one-way privacy perturbations.
 
 **Q: Can I mask two batches on different days and still join them together?**  
-For small/low-collision batches, set the same `SAFE_TABLE_SALT` environment variable on both runs. Note that in `0.2.2`, collision retries still depend on row encounter order and batch inputs, so cross-run determinism can drift when collisions occur (using `--style token` reduces realistic-pool collisions compared to small word lists, though full order-independent cross-run determinism is planned for `0.4.0`).
+For small/low-collision batches, set the same `SAFE_TABLE_SALT` environment variable on both runs. Note that in `0.2.3`, collision retries still depend on row encounter order and batch inputs, so cross-run determinism can drift when collisions occur (using `--style token` reduces realistic-pool collisions compared to small word lists, though full order-independent cross-run determinism is planned for `0.4.0`).
 
 **Q: Does `safe-table` make any network requests or send data to an API?**  
 Never. It uses only Python's standard library (`csv`, `json`, `hmac`, `hashlib`, `re`, `datetime`) and works completely air-gapped.

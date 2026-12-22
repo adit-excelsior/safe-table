@@ -651,6 +651,8 @@ class MaskingEngine:
                     rows=new_rows,
                     sheet_name=table.sheet_name,
                     workbook_name=table.workbook_name,
+                    delimiter=table.delimiter,
+                    encoding=table.encoding,
                 )
             )
 
@@ -1101,6 +1103,8 @@ def unmask_rows(
             rows=new_rows,
             sheet_name=table.sheet_name,
             workbook_name=table.workbook_name,
+            delimiter=table.delimiter,
+            encoding=table.encoding,
         ),
         replacements_made,
     )
