@@ -3,6 +3,7 @@ import json
 import os
 import tempfile
 import unittest
+import zipfile
 from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime
 from decimal import Decimal, ROUND_HALF_EVEN
@@ -713,11 +714,12 @@ class TestSafeTable(unittest.TestCase):
 
     def test_version_and_readme_pypi_urls_clean(self):
         repo_root = self.examples_dir.parent
-        self.assertEqual(safe_table.__version__, "0.2.3")
+        self.assertEqual(safe_table.__version__, "0.2.4")
         pyproj = (repo_root / "pyproject.toml").read_text(encoding="utf-8")
-        self.assertIn('version = "0.2.3"', pyproj)
+        self.assertIn('version = "0.2.4"', pyproj)
         changelog = (repo_root / "CHANGELOG.md").read_text(encoding="utf-8")
         self.assertIn("## [0.2.3]", changelog)
+        self.assertIn("## [0.2.4]", changelog)
         readme = (repo_root / "README.md").read_text(encoding="utf-8")
         self.assertIn("## Known Limitations and Security Considerations", readme)
         self.assertNotIn('src="docs/', readme)
@@ -2049,6 +2051,676 @@ class TestSafeTable(unittest.TestCase):
             self.assertEqual(load_table(utf32_p, encoding="utf-32-le").columns, ["customer_id", "email"])
             with self.assertRaises(CSVIntegrityError):
                 load_table(utf32_p, encoding="utf-32-be")
+
+
+
+    # ------------------------------------------------------------------
+    # v0.2.4 Excel Header Row Selection & Row-Width Integrity Tests
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _build_raw_xlsx(dest: Path, sheet_xml_specs):
+        """
+        Build a minimal valid OOXML .xlsx workbook using stdlib zipfile only.
+        `sheet_xml_specs` is a list of (sheet_name, sheet_data_inner_xml, extra_after_sheetdata_xml).
+        """
+        ns_main = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+        ns_rel_doc = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+        ns_rel_pkg = "http://schemas.openxmlformats.org/package/2006/relationships"
+
+        sheets_tags = []
+        wb_rels = []
+        ct_overrides = [
+            '<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>'
+        ]
+        ws_files = []
+
+        for idx, (s_name, sheet_data_xml, extra_xml) in enumerate(sheet_xml_specs, start=1):
+            rid = f"rId{idx}"
+            sheets_tags.append(f'<sheet name="{s_name}" sheetId="{idx}" r:id="{rid}"/>')
+            wb_rels.append(
+                f'<Relationship Id="{rid}" '
+                'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" '
+                f'Target="worksheets/sheet{idx}.xml"/>'
+            )
+            ct_overrides.append(
+                f'<Override PartName="/xl/worksheets/sheet{idx}.xml" '
+                'ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>'
+            )
+            ws_xml = (
+                '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                f'<worksheet xmlns="{ns_main}" xmlns:r="{ns_rel_doc}">'
+                f"<sheetData>{sheet_data_xml}</sheetData>"
+                f"{extra_xml}"
+                "</worksheet>"
+            )
+            ws_files.append((f"xl/worksheets/sheet{idx}.xml", ws_xml))
+
+        wb_xml = (
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            f'<workbook xmlns="{ns_main}" xmlns:r="{ns_rel_doc}">'
+            f"<sheets>{''.join(sheets_tags)}</sheets>"
+            "</workbook>"
+        )
+        wb_rels_xml = (
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            f'<Relationships xmlns="{ns_rel_pkg}">{"".join(wb_rels)}</Relationships>'
+        )
+        root_rels_xml = (
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            f'<Relationships xmlns="{ns_rel_pkg}">'
+            '<Relationship Id="rId1" '
+            'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" '
+            'Target="xl/workbook.xml"/>'
+            "</Relationships>"
+        )
+        ct_xml = (
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+            '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+            '<Default Extension="xml" ContentType="application/xml"/>'
+            f"{''.join(ct_overrides)}"
+            "</Types>"
+        )
+
+        with zipfile.ZipFile(dest, "w", zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("[Content_Types].xml", ct_xml.encode("utf-8"))
+            zf.writestr("_rels/.rels", root_rels_xml.encode("utf-8"))
+            zf.writestr("xl/workbook.xml", wb_xml.encode("utf-8"))
+            zf.writestr("xl/_rels/workbook.xml.rels", wb_rels_xml.encode("utf-8"))
+            for member, xml_body in ws_files:
+                zf.writestr(member, xml_body.encode("utf-8"))
+
+    @classmethod
+    def _build_titled_sales_fixture(cls, dest: Path, include_orders_sheet: bool = False):
+        """
+        Realistic XLSX fixture:
+          Row 1: Merged title cell A1:D1 ("Customer Sales Report")
+          Row 2: Completely blank row (omitted in Customers; explicit empty <row r="2"/> in Orders)
+          Row 3: Headers (customer_id, customer_name, email, revenue)
+          Row 4-5: Data rows with join key, PII, and numeric revenue
+        """
+        customers_rows = (
+            '<row r="1">'
+            '<c r="A1" t="inlineStr"><is><t>Customer Sales Report</t></is></c>'
+            "</row>"
+            '<row r="3">'
+            '<c r="A3" t="inlineStr"><is><t>customer_id</t></is></c>'
+            '<c r="B3" t="inlineStr"><is><t>customer_name</t></is></c>'
+            '<c r="C3" t="inlineStr"><is><t>email</t></is></c>'
+            '<c r="D3" t="inlineStr"><is><t>revenue</t></is></c>'
+            "</row>"
+            '<row r="4">'
+            '<c r="A4" t="inlineStr"><is><t>C001</t></is></c>'
+            '<c r="B4" t="inlineStr"><is><t>John Mercer</t></is></c>'
+            '<c r="C4" t="inlineStr"><is><t>john.mercer@demo.example</t></is></c>'
+            '<c r="D4"><v>500.00</v></c>'
+            "</row>"
+            '<row r="5">'
+            '<c r="A5" t="inlineStr"><is><t>C002</t></is></c>'
+            '<c r="B5" t="inlineStr"><is><t>Sarah Novak</t></is></c>'
+            '<c r="C5" t="inlineStr"><is><t>sarah.novak@demo.example</t></is></c>'
+            '<c r="D5"><v>700.00</v></c>'
+            "</row>"
+        )
+        merge_xml = '<mergeCells count="1"><mergeCell ref="A1:D1"/></mergeCells>'
+        specs = [("Customers", customers_rows, merge_xml)]
+
+        if include_orders_sheet:
+            orders_rows = (
+                '<row r="1">'
+                '<c r="A1" t="inlineStr"><is><t>Q4 Orders Summary</t></is></c>'
+                "</row>"
+                '<row r="2"/>'
+                '<row r="3">'
+                '<c r="A3" t="inlineStr"><is><t>order_id</t></is></c>'
+                '<c r="B3" t="inlineStr"><is><t>customer_id</t></is></c>'
+                '<c r="C3" t="inlineStr"><is><t>amount</t></is></c>'
+                "</row>"
+                '<row r="4">'
+                '<c r="A4" t="inlineStr"><is><t>ORD-1</t></is></c>'
+                '<c r="B4" t="inlineStr"><is><t>C001</t></is></c>'
+                '<c r="C4"><v>250.00</v></c>'
+                "</row>"
+                '<row r="5">'
+                '<c r="A5" t="inlineStr"><is><t>ORD-2</t></is></c>'
+                '<c r="B5" t="inlineStr"><is><t>C002</t></is></c>'
+                '<c r="C5"><v>420.00</v></c>'
+                "</row>"
+                '<row r="6">'
+                '<c r="A6" t="inlineStr"><is><t>ORD-3</t></is></c>'
+                '<c r="B6" t="inlineStr"><is><t>C001</t></is></c>'
+                '<c r="C6"><v>150.00</v></c>'
+                "</row>"
+            )
+            orders_merge = '<mergeCells count="1"><mergeCell ref="A1:C1"/></mergeCells>'
+            specs.append(("Orders", orders_rows, orders_merge))
+
+        cls._build_raw_xlsx(dest, specs)
+
+    def test_024_xlsx_backward_compat_and_explicit_header_row_selection(self):
+        # A. Conventional workbook without header_row still works identically
+        conventional = load_tables(self.examples_dir / "crm_export.xlsx")
+        self.assertEqual(len(conventional), 3)
+        self.assertEqual(len(conventional[0].rows), 55)
+        self.assertEqual(conventional[0].rows[0]["customer_id"], "CUST-1001")
+
+        # Also works explicitly with header_row=1
+        explicit_row1 = load_tables(self.examples_dir / "crm_export.xlsx", header_row=1)
+        self.assertEqual(explicit_row1[0].columns, conventional[0].columns)
+        self.assertEqual(explicit_row1[0].rows, conventional[0].rows)
+
+        # B. Explicit header_row=3 on workbook with merged title (row 1) + blank row (row 2)
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_p = Path(tmp)
+            wb_p = tmp_p / "sales_report.xlsx"
+            self._build_titled_sales_fixture(wb_p, include_orders_sheet=False)
+
+            # Without header_row, default row 1 has width 1 and row 3 has B3/C3/D3 -> MUST reject truncation!
+            with self.assertRaises(ValueError) as ctx_def:
+                load_table(wb_p)
+            self.assertIn("row 3", str(ctx_def.exception))
+            self.assertIn("B3", str(ctx_def.exception))
+
+            # With header_row=3, extracts exact 4 columns and preserves both data rows (no row lost)
+            tbl = load_table(wb_p, header_row=3)
+            self.assertEqual(tbl.columns, ["customer_id", "customer_name", "email", "revenue"])
+            self.assertEqual(len(tbl.rows), 2)
+            self.assertEqual(tbl.rows[0]["customer_id"], "C001")
+            self.assertEqual(tbl.rows[0]["customer_name"], "John Mercer")
+            self.assertEqual(tbl.rows[0]["email"], "john.mercer@demo.example")
+            self.assertEqual(tbl.rows[0]["revenue"], "500.00")
+            self.assertEqual(tbl.rows[1]["customer_id"], "C002")
+            self.assertEqual(tbl.rows[1]["revenue"], "700.00")
+
+            # Fallback physical row order when <row> omits r attribute
+            no_r_wb = tmp_p / "no_row_attr.xlsx"
+            no_r_xml = (
+                '<row><c r="A1" t="inlineStr"><is><t>Intro Banner</t></is></c></row>'
+                "<row/>"
+                '<row>'
+                '<c r="A3" t="inlineStr"><is><t>customer_id</t></is></c>'
+                '<c r="B3" t="inlineStr"><is><t>full_name</t></is></c>'
+                "</row>"
+                '<row>'
+                '<c r="A4" t="inlineStr"><is><t>C001</t></is></c>'
+                '<c r="B4" t="inlineStr"><is><t>Alice Lin</t></is></c>'
+                "</row>"
+            )
+            self._build_raw_xlsx(no_r_wb, [("Sheet1", no_r_xml, "")])
+            t_nor = load_table(no_r_wb, header_row=3)
+            self.assertEqual(t_nor.columns, ["customer_id", "full_name"])
+            self.assertEqual(t_nor.rows, [{"customer_id": "C001", "full_name": "Alice Lin"}])
+
+            # header_row applies only to .xlsx; CSV/TSV/JSON/JSONL remain unchanged when valid header_row is passed
+            csv_tbl = load_table(self.examples_dir / "customers.csv", header_row=3)
+            self.assertEqual(len(csv_tbl.rows), 55)
+            self.assertEqual(csv_tbl.columns[0], "customer_id")
+
+    def test_024_xlsx_invalid_header_row_selections_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_p = Path(tmp)
+            wb_p = tmp_p / "titled.xlsx"
+            self._build_titled_sales_fixture(wb_p, include_orders_sheet=True)
+
+            # Row 0, negative, bool, float, string through Python API
+            for bad in (0, -1, -5, True, False, 1.5, "3", [3]):
+                with self.assertRaises(ValueError, msg=f"read_xlsx_sheets({bad!r})"):
+                    read_xlsx_sheets(wb_p, header_row=bad)
+                with self.assertRaises(ValueError, msg=f"load_tables({bad!r})"):
+                    load_tables(wb_p, header_row=bad)
+                with self.assertRaises(ValueError, msg=f"load_table({bad!r})"):
+                    load_table(wb_p, header_row=bad)
+
+            # Row beyond populated range
+            with self.assertRaises(ValueError) as ctx_oob:
+                read_xlsx_sheets(wb_p, header_row=99)
+            self.assertIn("Header row 99 not found", str(ctx_oob.exception))
+            self.assertIn("Customers", str(ctx_oob.exception))
+
+            # Blank selected header row (row 2 is omitted in Customers and explicit empty <row r="2"/> in Orders)
+            with self.assertRaises(ValueError) as ctx_blank_omit:
+                read_xlsx_sheets(wb_p, selected_sheets=["Customers"], header_row=2)
+            self.assertIn("Header row 2 not found", str(ctx_blank_omit.exception))
+
+            with self.assertRaises(ValueError) as ctx_blank_explicit:
+                read_xlsx_sheets(wb_p, selected_sheets=["Orders"], header_row=2)
+            self.assertIn("Header row 2", str(ctx_blank_explicit.exception))
+            self.assertIn("blank", str(ctx_blank_explicit.exception).lower())
+
+            # Empty worksheet
+            empty_wb = tmp_p / "empty.xlsx"
+            self._build_raw_xlsx(empty_wb, [("EmptyTab", "", "")])
+            # Default header_row=None returns empty table cleanly
+            self.assertEqual(read_xlsx_sheets(empty_wb), [("EmptyTab", [], [])])
+            # Explicit header_row=1 fails cleanly
+            with self.assertRaises(ValueError) as ctx_emp:
+                read_xlsx_sheets(empty_wb, header_row=1)
+            self.assertIn("EmptyTab", str(ctx_emp.exception))
+
+            # CLI rejects invalid --header-row and --masked-header-row cleanly with exit code 2
+            for bad_cli in ("0", "-2", "abc", "2.5", ""):
+                err = io.StringIO()
+                with redirect_stderr(err):
+                    rc = cli.main(["scan", str(wb_p), "--header-row", bad_cli])
+                self.assertEqual(rc, 2, msg=f"CLI --header-row {bad_cli!r}")
+                self.assertIn("Error:", err.getvalue())
+
+            # Policy JSON rejects boolean/string/zero header_row
+            for bad_json_val in (0, -1, True, "3", 2.5):
+                pol_p = tmp_p / "bad_pol.json"
+                pol_p.write_text(json.dumps({"header_row": bad_json_val}), encoding="utf-8")
+                err = io.StringIO()
+                with redirect_stderr(err):
+                    rc = cli.main(["mask", str(wb_p), "--config", str(pol_p), "--out", str(tmp_p / "o")])
+                self.assertEqual(rc, 2, msg=f"policy header_row={bad_json_val!r}")
+                self.assertIn("Error:", err.getvalue())
+
+    def test_024_xlsx_row_width_integrity_sparse_refs_and_privacy(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_p = Path(tmp)
+            secret_pii = "SECRET_VIP_SSN_999-88-7777"
+
+            # Sparse row 4 has A4, C4, empty trailing E4 (ignored), and populated F4 (MUST fail without leaking secret_pii!)
+            wide_wb = tmp_p / "wide_sparse.xlsx"
+            wide_xml = (
+                '<row r="1"><c r="A1" t="inlineStr"><is><t>Banner</t></is></c></row>'
+                '<row r="3">'
+                '<c r="A3" t="inlineStr"><is><t>customer_id</t></is></c>'
+                '<c r="B3" t="inlineStr"><is><t>customer_name</t></is></c>'
+                '<c r="C3" t="inlineStr"><is><t>revenue</t></is></c>'
+                '<c r="D3" t="inlineStr"><is><t>   </t></is></c>'
+                "</row>"
+                '<row r="4">'
+                '<c r="A4" t="inlineStr"><is><t>C001</t></is></c>'
+                '<c r="C4"><v>500</v></c>'
+                '<c r="E4" t="inlineStr"><is><t>   </t></is></c>'
+                f'<c r="F4" t="inlineStr"><is><t>{secret_pii}</t></is></c>'
+                "</row>"
+            )
+            self._build_raw_xlsx(wide_wb, [("SalesData", wide_xml, "")])
+
+            with self.assertRaises(ValueError) as ctx_w:
+                read_xlsx_sheets(wide_wb, header_row=3)
+            msg = str(ctx_w.exception)
+            self.assertIn("wide_sparse.xlsx", msg)
+            self.assertIn("SalesData", msg)
+            self.assertIn("row 4", msg)
+            self.assertIn("F4", msg)
+            self.assertNotIn("E4", msg)
+            self.assertNotIn(secret_pii, msg)
+
+            # Empty trailing cells beyond header width MUST NOT trigger a false error
+            ok_trailing_wb = tmp_p / "empty_trailing.xlsx"
+            ok_xml = (
+                '<row r="1">'
+                '<c r="A1" t="inlineStr"><is><t>customer_id</t></is></c>'
+                '<c r="B1" t="inlineStr"><is><t>customer_name</t></is></c>'
+                '<c r="C1" t="inlineStr"><is><t>revenue</t></is></c>'
+                "</row>"
+                '<row r="2">'
+                '<c r="A2" t="inlineStr"><is><t>C001</t></is></c>'
+                '<c r="C2"><v>500</v></c>'
+                '<c r="E2" t="inlineStr"><is><t></t></is></c>'
+                '<c r="F2" t="inlineStr"><is><t>   </t></is></c>'
+                "</row>"
+            )
+            self._build_raw_xlsx(ok_trailing_wb, [("CleanTab", ok_xml, "")])
+            parsed_ok = read_xlsx_sheets(ok_trailing_wb)
+            self.assertEqual(parsed_ok[0][1], ["customer_id", "customer_name", "revenue"])
+            self.assertEqual(parsed_ok[0][2], [{"customer_id": "C001", "customer_name": "", "revenue": "500"}])
+
+            # Validation also catches populated overflow when default header_row=None is used
+            default_ovf_wb = tmp_p / "default_ovf.xlsx"
+            def_xml = (
+                '<row r="1">'
+                '<c r="A1" t="inlineStr"><is><t>id</t></is></c>'
+                '<c r="B1" t="inlineStr"><is><t>name</t></is></c>'
+                "</row>"
+                '<row r="2">'
+                '<c r="A2" t="inlineStr"><is><t>1</t></is></c>'
+                '<c r="B2" t="inlineStr"><is><t>Alice</t></is></c>'
+                f'<c r="D2" t="inlineStr"><is><t>{secret_pii}</t></is></c>'
+                "</row>"
+            )
+            self._build_raw_xlsx(default_ovf_wb, [("Sheet1", def_xml, "")])
+            with self.assertRaises(ValueError) as ctx_do:
+                read_xlsx_sheets(default_ovf_wb)
+            self.assertIn("row 2", str(ctx_do.exception))
+            self.assertIn("D2", str(ctx_do.exception))
+            self.assertNotIn(secret_pii, str(ctx_do.exception))
+
+    def test_024_xlsx_multisheet_header_row_and_strict_sheet_failure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_p = Path(tmp)
+            wb_multi = tmp_p / "multi_titled.xlsx"
+            self._build_titled_sales_fixture(wb_multi, include_orders_sheet=True)
+
+            # All selected sheets read from physical row 3
+            tables = load_tables(wb_multi, header_row=3)
+            self.assertEqual([t.sheet_name for t in tables], ["Customers", "Orders"])
+            self.assertEqual(tables[0].columns, ["customer_id", "customer_name", "email", "revenue"])
+            self.assertEqual(tables[1].columns, ["order_id", "customer_id", "amount"])
+            self.assertEqual(len(tables[0].rows), 2)
+            self.assertEqual(len(tables[1].rows), 3)
+
+            # Sheet filtering + missing worksheet error preserved
+            only_orders = load_tables(wb_multi, sheets=["Orders"], header_row=3)
+            self.assertEqual([t.sheet_name for t in only_orders], ["Orders"])
+            with self.assertRaises(ValueError) as ctx_miss:
+                load_tables(wb_multi, sheets=["NonExistent"], header_row=3)
+            self.assertIn("not found", str(ctx_miss.exception))
+
+            # If one selected sheet has an invalid (blank/missing) row 3, MUST fail rather than fall back!
+            mismatch_wb = tmp_p / "mismatch_sheets.xlsx"
+            good_s = (
+                '<row r="1"><c r="A1" t="inlineStr"><is><t>Banner</t></is></c></row>'
+                '<row r="3"><c r="A3" t="inlineStr"><is><t>id</t></is></c><c r="B3" t="inlineStr"><is><t>name</t></is></c></row>'
+                '<row r="4"><c r="A4" t="inlineStr"><is><t>1</t></is></c><c r="B4" t="inlineStr"><is><t>Alice</t></is></c></row>'
+            )
+            bad_s = (
+                '<row r="1"><c r="A1" t="inlineStr"><is><t>id</t></is></c><c r="B1" t="inlineStr"><is><t>name</t></is></c></row>'
+                '<row r="2"><c r="A2" t="inlineStr"><is><t>1</t></is></c><c r="B2" t="inlineStr"><is><t>Alice</t></is></c></row>'
+            )
+            self._build_raw_xlsx(mismatch_wb, [("GoodSheet", good_s, ""), ("ShortSheet", bad_s, "")])
+            with self.assertRaises(ValueError) as ctx_mm:
+                load_tables(mismatch_wb, header_row=3)
+            self.assertIn("ShortSheet", str(ctx_mm.exception))
+            self.assertIn("Header row 3 not found", str(ctx_mm.exception))
+
+            # Selecting only GoodSheet succeeds cleanly
+            good_only = load_tables(mismatch_wb, sheets=["GoodSheet"], header_row=3)
+            self.assertEqual(len(good_only), 1)
+            self.assertEqual(good_only[0].rows[0]["name"], "Alice")
+
+    def test_024_xlsx_end_to_end_cli_workflow_and_policy_precedence(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_p = Path(tmp)
+            src_wb = tmp_p / "report_q4.xlsx"
+            self._build_titled_sales_fixture(src_wb, include_orders_sheet=True)
+
+            # 1. scan with --header-row 3
+            s_out = io.StringIO()
+            with redirect_stdout(s_out):
+                rc_s = cli.main(["scan", str(src_wb), "--header-row", "3"])
+            self.assertEqual(rc_s, 0)
+            self.assertIn("customer_name", s_out.getvalue())
+            self.assertIn("email", s_out.getvalue())
+            self.assertIn("--header-row 3", s_out.getvalue())
+
+            # 2. mask with --header-row 3
+            out_dir = tmp_p / "masked"
+            vault_p = tmp_p / "vault.json"
+            m_out = io.StringIO()
+            with redirect_stdout(m_out):
+                rc_m = cli.main(
+                    [
+                        "mask", str(src_wb),
+                        "--header-row", "3",
+                        "--keys", "customer_id",
+                        "--jitter-amounts", "0.05",
+                        "--salt", "xlsx-024-salt",
+                        "--out", str(out_dir),
+                        "--vault", str(vault_p),
+                    ]
+                )
+            self.assertEqual(rc_m, 0)
+            self.assertIn("[PRESERVED]", m_out.getvalue())
+            self.assertIn("PASS", m_out.getvalue())
+
+            masked_wb = out_dir / "report_q4.xlsx"
+            self.assertTrue(masked_wb.exists())
+
+            # Masked workbook starts headers on row 1; verify joins preserved & PII actually masked
+            m_tables = load_tables(masked_wb, header_row=1)
+            self.assertEqual([t.sheet_name for t in m_tables], ["Customers", "Orders"])
+            m_cust, m_ord = m_tables[0], m_tables[1]
+            self.assertEqual(len(m_cust.rows), 2)
+            self.assertEqual(len(m_ord.rows), 3)
+            self.assertNotEqual(m_cust.rows[0]["customer_id"], "C001")
+            self.assertNotEqual(m_cust.rows[0]["customer_name"], "John Mercer")
+            self.assertNotEqual(m_cust.rows[0]["email"], "john.mercer@demo.example")
+            self.assertEqual(m_cust.rows[0]["customer_id"], m_ord.rows[0]["customer_id"])
+            self.assertEqual(m_cust.rows[0]["customer_id"], m_ord.rows[2]["customer_id"])
+            self.assertEqual(m_cust.rows[1]["customer_id"], m_ord.rows[1]["customer_id"])
+
+            # 3. verify with independent --header-row 3 (source) and --masked-header-row 1 (masked)
+            v_out = io.StringIO()
+            with redirect_stdout(v_out):
+                rc_v = cli.main(
+                    [
+                        "verify",
+                        "--source", str(src_wb),
+                        "--masked", str(masked_wb),
+                        "--header-row", "3",
+                        "--masked-header-row", "1",
+                        "--keys", "customer_id",
+                    ]
+                )
+            self.assertEqual(rc_v, 0)
+            self.assertIn("PASS:", v_out.getvalue())
+
+            # Proves --masked-header-row is truly independent: passing wrong --masked-header-row 3 fails cleanly
+            v_err = io.StringIO()
+            with redirect_stderr(v_err):
+                rc_v_bad = cli.main(
+                    [
+                        "verify",
+                        "--source", str(src_wb),
+                        "--masked", str(masked_wb),
+                        "--header-row", "3",
+                        "--masked-header-row", "9",
+                        "--keys", "customer_id",
+                    ]
+                )
+            self.assertEqual(rc_v_bad, 2)
+            self.assertIn("Header row 9 not found", v_err.getvalue())
+
+            # 4. unmask with --header-row 1 restores original PII and join keys
+            restored_wb = tmp_p / "restored.xlsx"
+            u_out = io.StringIO()
+            with redirect_stdout(u_out):
+                rc_u = cli.main(
+                    [
+                        "unmask", str(masked_wb),
+                        "--header-row", "1",
+                        "--vault", str(vault_p),
+                        "--out", str(restored_wb),
+                    ]
+                )
+            self.assertEqual(rc_u, 0)
+            r_tables = load_tables(restored_wb, header_row=1)
+            self.assertEqual(r_tables[0].rows[0]["customer_id"], "C001")
+            self.assertEqual(r_tables[0].rows[0]["customer_name"], "John Mercer")
+            self.assertEqual(r_tables[0].rows[0]["email"], "john.mercer@demo.example")
+            self.assertEqual(r_tables[1].rows[0]["customer_id"], "C001")
+            self.assertEqual(r_tables[1].rows[1]["customer_id"], "C002")
+
+            # Also verify unmask works with --header-row 3 on a shifted masked workbook
+            shifted_masked_wb = tmp_p / "shifted_masked.xlsx"
+            shifted_xml = (
+                '<row r="1"><c r="A1" t="inlineStr"><is><t>AI Output Banner</t></is></c></row>'
+                '<row r="3">'
+                '<c r="A3" t="inlineStr"><is><t>customer_id</t></is></c>'
+                '<c r="B3" t="inlineStr"><is><t>customer_name</t></is></c>'
+                "</row>"
+                '<row r="4">'
+                f'<c r="A4" t="inlineStr"><is><t>{m_cust.rows[0]["customer_id"]}</t></is></c>'
+                f'<c r="B4" t="inlineStr"><is><t>{m_cust.rows[0]["customer_name"]}</t></is></c>'
+                "</row>"
+            )
+            self._build_raw_xlsx(shifted_masked_wb, [("AIResult", shifted_xml, "")])
+            restored_shifted = tmp_p / "restored_shifted.xlsx"
+            with redirect_stdout(io.StringIO()):
+                rc_us = cli.main(
+                    [
+                        "unmask", str(shifted_masked_wb),
+                        "--header-row", "3",
+                        "--vault", str(vault_p),
+                        "--out", str(restored_shifted),
+                    ]
+                )
+            self.assertEqual(rc_us, 0)
+            rs_tbl = load_table(restored_shifted)
+            self.assertEqual(rs_tbl.rows[0]["customer_id"], "C001")
+            self.assertEqual(rs_tbl.rows[0]["customer_name"], "John Mercer")
+
+            # 5. Policy configuration support (header_row & masked_header_row)
+            pol_p = tmp_p / "xlsx_policy.json"
+            pol_p.write_text(
+                json.dumps(
+                    {
+                        "keys": ["customer_id"],
+                        "jitter_amounts": 0.05,
+                        "header_row": 3,
+                        "masked_header_row": 1,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            out_pol = tmp_p / "masked_pol"
+            with redirect_stdout(io.StringIO()):
+                rc_pm = cli.main(["mask", str(src_wb), "--config", str(pol_p), "--salt", "ps", "--out", str(out_pol)])
+                rc_pv = cli.main(["verify", "--source", str(src_wb), "--masked", str(out_pol / src_wb.name), "--config", str(pol_p)])
+            self.assertEqual(rc_pm, 0)
+            self.assertEqual(rc_pv, 0)
+
+            # 6. CLI-over-policy precedence: policy has wrong header_row=99 & masked_header_row=99,
+            #    explicit CLI --header-row 3 and --masked-header-row 1 MUST override and succeed
+            wrong_pol = tmp_p / "wrong_pol.json"
+            wrong_pol.write_text(
+                json.dumps({"keys": ["customer_id"], "header_row": 99, "masked_header_row": 99}),
+                encoding="utf-8",
+            )
+            out_override = tmp_p / "masked_override"
+            with redirect_stdout(io.StringIO()):
+                rc_om = cli.main(
+                    ["mask", str(src_wb), "--config", str(wrong_pol), "--header-row", "3", "--salt", "ps", "--out", str(out_override)]
+                )
+                rc_ov = cli.main(
+                    [
+                        "verify",
+                        "--source", str(src_wb),
+                        "--masked", str(out_override / src_wb.name),
+                        "--config", str(wrong_pol),
+                        "--header-row", "3",
+                        "--masked-header-row", "1",
+                    ]
+                )
+            self.assertEqual(rc_om, 0)
+            self.assertEqual(rc_ov, 0)
+
+
+
+    def test_024_xlsx_row_and_cell_reference_consistency_and_privacy(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_p = Path(tmp)
+            secret_pii = "CONFIDENTIAL_ROWREF_LEAK_88421"
+
+            # B. Missing row/@r attribute with inconsistent cell references (inferred row 2 has A3, B3)
+            missing_r_bad = tmp_p / "missing_r_mismatch.xlsx"
+            missing_r_xml = (
+                '<row r="1"><c r="A1" t="inlineStr"><is><t>Sales Title</t></is></c></row>'
+                "<row>"
+                '<c r="A3" t="inlineStr"><is><t>customer_id</t></is></c>'
+                '<c r="B3" t="inlineStr"><is><t>customer_name</t></is></c>'
+                "</row>"
+                "<row>"
+                '<c r="A4" t="inlineStr"><is><t>C001</t></is></c>'
+                f'<c r="B4" t="inlineStr"><is><t>{secret_pii}</t></is></c>'
+                "</row>"
+            )
+            self._build_raw_xlsx(missing_r_bad, [("SalesSheet", missing_r_xml, "")])
+
+            for hr in (None, 3):
+                with self.assertRaises(ValueError, msg=f"header_row={hr!r}") as ctx_b:
+                    read_xlsx_sheets(missing_r_bad, header_row=hr)
+                msg_b = str(ctx_b.exception)
+                self.assertIn("missing_r_mismatch.xlsx", msg_b)
+                self.assertIn("SalesSheet", msg_b)
+                self.assertIn("inferred physical row 2", msg_b)
+                self.assertIn("A3, B3", msg_b)
+                self.assertIn("inconsistent OOXML row and cell references", msg_b)
+                self.assertNotIn(secret_pii, msg_b)
+
+            # C. Explicit row/@r="2" with inconsistent cell references A3, B3
+            explicit_r_bad = tmp_p / "explicit_r_mismatch.xlsx"
+            explicit_r_xml = (
+                '<row r="1"><c r="A1" t="inlineStr"><is><t>Banner</t></is></c></row>'
+                '<row r="2">'
+                f'<c r="A3" t="inlineStr"><is><t>{secret_pii}</t></is></c>'
+                '<c r="B3" t="inlineStr"><is><t>John Mercer</t></is></c>'
+                "</row>"
+            )
+            self._build_raw_xlsx(explicit_r_bad, [("ExplicitSheet", explicit_r_xml, "")])
+
+            with self.assertRaises(ValueError) as ctx_c:
+                read_xlsx_sheets(explicit_r_bad)
+            msg_c = str(ctx_c.exception)
+            self.assertIn("explicit_r_mismatch.xlsx", msg_c)
+            self.assertIn("ExplicitSheet", msg_c)
+            self.assertIn("declared physical row 2", msg_c)
+            self.assertIn("A3, B3", msg_c)
+            self.assertIn("inconsistent OOXML row and cell references", msg_c)
+            self.assertNotIn(secret_pii, msg_c)
+
+            # D. Conflicting cell references within one row (A2 and B3 inside row 2, and A3/B4 inside inferred row 2)
+            mixed_refs_wb = tmp_p / "conflicting_in_row.xlsx"
+            mixed_refs_xml = (
+                '<row r="1">'
+                '<c r="A1" t="inlineStr"><is><t>customer_id</t></is></c>'
+                '<c r="B1" t="inlineStr"><is><t>customer_name</t></is></c>'
+                "</row>"
+                '<row r="2">'
+                '<c r="A2" t="inlineStr"><is><t>C001</t></is></c>'
+                f'<c r="B3" t="inlineStr"><is><t>{secret_pii}</t></is></c>'
+                "</row>"
+            )
+            self._build_raw_xlsx(mixed_refs_wb, [("MixedRefs", mixed_refs_xml, "")])
+
+            with self.assertRaises(ValueError) as ctx_d:
+                read_xlsx_sheets(mixed_refs_wb)
+            msg_d = str(ctx_d.exception)
+            self.assertIn("conflicting_in_row.xlsx", msg_d)
+            self.assertIn("MixedRefs", msg_d)
+            self.assertIn("declared physical row 2", msg_d)
+            self.assertIn("A2", msg_d)
+            self.assertIn("B3", msg_d)
+            self.assertIn("inconsistent OOXML row and cell references", msg_d)
+            self.assertNotIn(secret_pii, msg_d)
+
+            # E. Invalid non-empty explicit row/@r attributes ("0", "-1", "abc") must fail cleanly
+            for label, bad_r in [("zero", "0"), ("negative", "-1"), ("non_numeric", "abc")]:
+                bad_r_wb = tmp_p / f"bad_r_{label}.xlsx"
+                bad_r_xml = (
+                    f'<row r="{bad_r}">'
+                    f'<c r="A1" t="inlineStr"><is><t>{secret_pii}</t></is></c>'
+                    "</row>"
+                )
+                self._build_raw_xlsx(bad_r_wb, [("BadRowAttr", bad_r_xml, "")])
+                with self.assertRaises(ValueError, msg=f"r={bad_r!r}") as ctx_e:
+                    read_xlsx_sheets(bad_r_wb)
+                msg_e = str(ctx_e.exception)
+                self.assertIn(f"bad_r_{label}.xlsx", msg_e)
+                self.assertIn("BadRowAttr", msg_e)
+                self.assertIn(bad_r, msg_e)
+                self.assertNotIn(secret_pii, msg_e)
+
+            # Valid row with cells lacking r attributes continues using column-order fallback cleanly
+            no_cell_r_wb = tmp_p / "no_cell_ref.xlsx"
+            no_cell_r_xml = (
+                '<row r="1">'
+                '<c t="inlineStr"><is><t>customer_id</t></is></c>'
+                '<c t="inlineStr"><is><t>customer_name</t></is></c>'
+                "</row>"
+                "<row>"
+                '<c r="A2" t="inlineStr"><is><t>C001</t></is></c>'
+                '<c t="inlineStr"><is><t>Alice Lin</t></is></c>'
+                "</row>"
+            )
+            self._build_raw_xlsx(no_cell_r_wb, [("FallbackCols", no_cell_r_xml, "")])
+            parsed_fb = read_xlsx_sheets(no_cell_r_wb)
+            self.assertEqual(parsed_fb[0][1], ["customer_id", "customer_name"])
+            self.assertEqual(parsed_fb[0][2], [{"customer_id": "C001", "customer_name": "Alice Lin"}])
 
 
 if __name__ == "__main__":

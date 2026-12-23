@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "safe-table"
-version = "0.2.3"
+version = "0.2.4"
 description = "Zero-dependency, offline, join-preserving dataset pseudonymizer and PII masking CLI for CSV, TSV, JSON, JSONL, and multi-sheet Excel (.xlsx)"
 readme = "README.md"
 license = { text = "MIT" }

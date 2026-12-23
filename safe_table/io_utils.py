@@ -12,7 +12,7 @@ from .csv_io import (
     validate_encoding,
     write_delimited_table,
 )
-from .xlsx_io import read_xlsx_sheets, write_xlsx_sheets
+from .xlsx_io import read_xlsx_sheets, validate_header_row, write_xlsx_sheets
 
 
 @dataclass
@@ -56,20 +56,24 @@ def load_tables(
     sheets: Optional[List[str]] = None,
     delimiter: Optional[str] = None,
     encoding: Optional[str] = None,
+    header_row: Optional[int] = None,
 ) -> List[TableData]:
     """
     Load one or more tables from a file.
-    For .xlsx workbooks, returns one TableData per worksheet (filtered by `sheets` if provided).
-    For CSV, TSV, JSON, and JSONL files, returns a 1-element list.
+    For .xlsx workbooks, returns one TableData per worksheet (filtered by `sheets` if provided,
+    using physical 1-based `header_row` when specified).
+    For CSV, TSV, JSON, and JSONL files, returns a 1-element list (`header_row` applies to .xlsx only).
     """
     if delimiter is not None:
         validate_delimiter(delimiter)
     if encoding is not None:
         validate_encoding(encoding)
+    if header_row is not None:
+        header_row = validate_header_row(header_row)
 
     fmt = detect_format(path)
     if fmt == "xlsx":
-        parsed_sheets = read_xlsx_sheets(path, selected_sheets=sheets)
+        parsed_sheets = read_xlsx_sheets(path, selected_sheets=sheets, header_row=header_row)
         out: List[TableData] = []
         for s_name, cols, rows in parsed_sheets:
             out.append(
@@ -92,15 +96,18 @@ def load_table(
     sheet: Optional[str] = None,
     delimiter: Optional[str] = None,
     encoding: Optional[str] = None,
+    header_row: Optional[int] = None,
 ) -> TableData:
     if delimiter is not None:
         validate_delimiter(delimiter)
     if encoding is not None:
         validate_encoding(encoding)
+    if header_row is not None:
+        header_row = validate_header_row(header_row)
 
     fmt = detect_format(path)
     if fmt == "xlsx":
-        tables = load_tables(path, sheets=[sheet] if sheet else None)
+        tables = load_tables(path, sheets=[sheet] if sheet else None, header_row=header_row)
         if not tables:
             raise ValueError(f"Workbook '{path}' contains no readable worksheets.")
         return tables[0]
