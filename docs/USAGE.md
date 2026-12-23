@@ -136,6 +136,7 @@ safe-table scan <files_or_dirs...> [options]
 | :--- | :--- | :--- |
 | `--keys COL1,COL2` | auto-inferred | Explicitly mark join key columns to highlight in the scan report |
 | `--sheets TAB1,TAB2` | all sheets | Comma-separated worksheet names to scan inside `.xlsx` workbooks |
+| `--header-row N` | first non-empty row | Explicit 1-based physical Excel row number containing column headers in `.xlsx` files (applies to all selected sheets; ignored for CSV/TSV/JSON/JSONL) |
 | `--delimiter CHAR` | `,` (CSV) / `\t` (TSV) | Explicit single-character delimiter (e.g., `--delimiter ';'`, `--delimiter '\t'`, or pipe; see Section 4a); never guesses ambiguous delimiters |
 | `--encoding CODEC` | strict UTF-8 (+ BOM) | Explicit text encoding override for legacy CSV/TSV files (e.g., `cp1252`, `latin-1`). UTF-8 BOM and UTF-16 LE/BE BOMs are handled automatically |
 | `--format text \| json` | `text` | Print human-readable table or machine-readable JSON |
@@ -156,6 +157,7 @@ safe-table mask <files_or_dirs...> --out <dir> [options]
 | `--out DIR` *(required)* |  -  | Destination directory for masked output files (filenames and formats are preserved) |
 | `--keys COL1,COL2` | auto-inferred | Comma-separated join key columns pseudonymized identically across every table |
 | `--sheets TAB1,TAB2` | all sheets | Comma-separated worksheet names to include from `.xlsx` workbooks |
+| `--header-row N` | first non-empty row | Explicit 1-based physical Excel row number containing column headers in `.xlsx` files (applies to all selected sheets; also configurable via `"header_row"` in `policy.json`) |
 | `--delimiter CHAR` | `,` (CSV) / `\t` (TSV) | Explicit single-character delimiter for CSV/TSV inputs and masked outputs (can also be set via `"delimiter"` in `policy.json`) |
 | `--encoding CODEC` | strict UTF-8 (+ BOM) | Explicit text encoding override for CSV/TSV inputs (e.g., `cp1252`, `latin-1`; can also be set via `"encoding"` in `policy.json`). Masked outputs are written in UTF-8 |
 | `--no-auto-keys` | `false` | Disable automatic inference of shared join keys when `--keys` is omitted |
@@ -193,6 +195,8 @@ safe-table verify --source <file_or_dir...> --masked <file_or_dir...> [options]
 | `--keep COL1,COL2` | - | Columns intentionally kept untouched |
 | `--scrub COL1,COL2` | - | Extra free-text columns to include in verification |
 | `--sheets TAB1,TAB2` | all sheets | Restrict verification to specific worksheets in `.xlsx` workbooks |
+| `--header-row N` | first non-empty row | Explicit 1-based physical Excel header row for source `.xlsx` workbook(s) (also configurable via `"header_row"` in `policy.json`) |
+| `--masked-header-row N` | first non-empty row | Explicit 1-based physical Excel header row for masked `.xlsx` workbook(s) (typically `1`, since masked workbooks start headers on row 1; also configurable via `"masked_header_row"` in `policy.json`) |
 | `--delimiter CHAR` | `,` (CSV) / `\t` (TSV) | Explicit single-character delimiter for both source and masked CSV/TSV files (or `"delimiter"` in `policy.json`) |
 | `--encoding CODEC` | strict UTF-8 (+ BOM) | Explicit text encoding override for source CSV/TSV files (e.g., `cp1252`, `latin-1`; or `"encoding"` in `policy.json`) |
 | `--masked-encoding CODEC` | strict UTF-8 (+ BOM) | Explicit text encoding override for masked CSV/TSV files if they are not UTF-8 (default works automatically for `safe-table mask` outputs) |
@@ -223,6 +227,7 @@ safe-table unmask <masked_file> --vault <vault.json> --out <restored_file> [--co
 | `--out FILE` *(required)* |  -  | Output file path for the restored table |
 | `--columns COL1,COL2` | all columns | Restrict unmasking to a specific subset of columns |
 | `--sheets TAB1,TAB2` | all sheets | Restrict unmasking to specific worksheets in an `.xlsx` workbook |
+| `--header-row N` | first non-empty row | Explicit 1-based physical Excel header row for `.xlsx` files (typically `1` for outputs created by `safe-table mask`, or `N` if headers were shifted) |
 | `--delimiter CHAR` | `,` (CSV) / `\t` (TSV) | Explicit single-character delimiter for the masked CSV/TSV file and restored output |
 | `--encoding CODEC` | strict UTF-8 (+ BOM) | Explicit text encoding override if the file being unmasked is not UTF-8 (restored output is written in UTF-8) |
 
@@ -281,6 +286,21 @@ safe-table verify --source examples/crm_export.xlsx --masked masked_xlsx/crm_exp
 safe-table unmask masked_xlsx/crm_export.xlsx --vault .safe-table-vault.json --out restored_crm_export.xlsx
 ```
 
+#### Excel Workbooks with Introductory Title Rows (`--header-row` & `--masked-header-row`)
+
+Many business Excel exports include a report title, merged banner, or blank rows above the actual column headers (for example, a merged title in row 1, a blank row 2, and real column headers on row 3):
+
+* **Default behaviour (when `--header-row` is omitted):** `safe-table` treats the first non-empty row of each worksheet as the header row. If later rows contain populated cells wider than that row (for example, a 1-cell title in `A1` followed by a 3-column table in `A3:C5`), `safe-table` stops with a privacy-safe error naming the workbook, worksheet, physical row, and offending column reference(s) rather than silently truncating data.
+* **Explicit 1-based row selection:** Pass `--header-row 3` (matching Excel's 1-based physical row numbering, counting blank rows) to read headers from row 3 and exclude pre-header title/metadata rows. `safe-table` does not guess header rows automatically and never silently falls back to another row if row `N` is missing or blank.
+* **Verifying workbooks with shifted source headers:** Because `safe-table mask` writes a clean tabular `.xlsx` workbook with headers starting on **row 1** (pre-header title/metadata rows are not preserved in masked output), pass both `--header-row` and `--masked-header-row` to `verify`:
+  ```bash
+  safe-table scan sales_report.xlsx --header-row 3
+  safe-table mask sales_report.xlsx --header-row 3 --keys customer_id --out masked/ --vault .safe-table-vault.json
+  safe-table verify --source sales_report.xlsx --masked masked/sales_report.xlsx --header-row 3 --masked-header-row 1 --keys customer_id
+  safe-table unmask masked/sales_report.xlsx --header-row 1 --vault .safe-table-vault.json --out restored_sales_report.xlsx
+  ```
+* **Current Excel limitations:** One `header_row` applies uniformly to all selected sheets in a workbook (per-sheet header mapping and multi-row header flattening are not supported). The writer reconstructs a simplified tabular `.xlsx` workbook: pre-header title/metadata rows, formulas (only cached values are read), charts, pivot tables, comments, merged cells, conditional formatting, custom number formats, macros, and hidden sheet states are not preserved.
+
 ## 5. Reusable Team Policies (`--config policy.json`)
 
 Instead of re-typing long CLI flags every week, store your dataset's masking policy in JSON (see `examples/policy.json`):
@@ -297,7 +317,9 @@ Instead of re-typing long CLI flags every week, store your dataset's masking pol
   },
   "shift_dates_days": 14,
   "style": "realistic",
-  "preserve_domain": false
+  "preserve_domain": false,
+  "header_row": 1,
+  "masked_header_row": 1
 }
 ```
 
@@ -307,7 +329,7 @@ Run it anytime:
 safe-table mask examples/ --config examples/policy.json --out masked/ --report audit_report.html
 ```
 
-Any flag passed directly on the command line (such as `--style token` or `--salt "$MY_SALT"`) overrides the value in `policy.json`.
+Any flag passed directly on the command line (such as `--style token`, `--header-row 3`, `--masked-header-row 1`, or `--salt "$MY_SALT"`) overrides the value in `policy.json`. Existing policy files without `header_row` or `masked_header_row` continue to work using the default first-non-empty-row behaviour.
 
 ---
 
@@ -379,7 +401,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: adit-excelsior/safe-table@v0.2.3
+      - uses: adit-excelsior/safe-table@v0.2.4
         with:
           path: "data/"
           fail-on-pii: "true"
@@ -407,7 +429,7 @@ jobs:
 `unmask` restores pseudonymized entities (IDs, names, emails, companies, phones, IPs). Numeric jitter (`--jitter`) and date shifts (`--shift-dates`) are intentionally one-way privacy perturbations.
 
 **Q: Can I mask two batches on different days and still join them together?**  
-For small/low-collision batches, set the same `SAFE_TABLE_SALT` environment variable on both runs. Note that in `0.2.3`, collision retries still depend on row encounter order and batch inputs, so cross-run determinism can drift when collisions occur (using `--style token` reduces realistic-pool collisions compared to small word lists, though full order-independent cross-run determinism is planned for `0.4.0`).
+For small/low-collision batches, set the same `SAFE_TABLE_SALT` environment variable on both runs. Note that in `0.2.4`, collision retries still depend on row encounter order and batch inputs, so cross-run determinism can drift when collisions occur (using `--style token` reduces realistic-pool collisions compared to small word lists, though full order-independent cross-run determinism is planned for `0.4.0`).
 
 **Q: Does `safe-table` make any network requests or send data to an API?**  
 Never. It uses only Python's standard library (`csv`, `json`, `hmac`, `hashlib`, `re`, `datetime`) and works completely air-gapped.

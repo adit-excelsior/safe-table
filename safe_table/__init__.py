@@ -3,7 +3,7 @@ safe-table: Zero-dependency, offline, join-preserving dataset pseudonymizer
 for data analysts and LLM workflows (CSV, TSV, JSON, JSONL, and multi-sheet XLSX).
 """
 
-__version__ = "0.2.3"
+__version__ = "0.2.4"
 
 from .csv_io import CSVIntegrityError
 from .detector import ColumnFinding, TableScan, detect_pii_in_text, scan_table

@@ -22,5 +22,7 @@
   },
   "shift_dates_days": 14,
   "style": "realistic",
-  "preserve_domain": false
+  "preserve_domain": false,
+  "header_row": 1,
+  "masked_header_row": 1
 }

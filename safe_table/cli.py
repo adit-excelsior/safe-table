@@ -20,7 +20,7 @@ from .io_utils import (
 )
 from .numeric import VALID_NUMBER_FORMATS, validate_jitter_fraction, validate_number_format
 from .report import render_html_report, render_json_report, render_markdown_report
-from .xlsx_io import write_xlsx_sheets
+from .xlsx_io import validate_header_row, write_xlsx_sheets
 
 
 def _parse_csv_arg(val: str) -> List[str]:
@@ -57,15 +57,56 @@ def _parse_encoding_arg(raw: Optional[str]) -> Optional[str]:
     return validate_encoding(raw)
 
 
+def _parse_header_row_cli(raw: Optional[str], flag_name: str = "--header-row") -> Optional[int]:
+    if raw is None:
+        return None
+    cleaned = raw.strip()
+    if not cleaned:
+        raise ValueError(
+            f"Invalid {flag_name} value {raw!r}: must be a positive 1-based integer (1 or greater)."
+        )
+    if cleaned[0] in "+-":
+        digits_ok = len(cleaned) > 1 and cleaned[1:].isdigit()
+    else:
+        digits_ok = cleaned.isdigit()
+    if not digits_ok:
+        raise ValueError(
+            f"Invalid {flag_name} value {raw!r}: must be a positive 1-based integer (1 or greater)."
+        )
+    return validate_header_row(int(cleaned), label=flag_name)
+
+
+def _resolve_header_row(
+    cli_val: Optional[str],
+    cfg_val: object,
+    flag_name: str = "--header-row",
+    cfg_key: str = "header_row",
+) -> Optional[int]:
+    if cli_val is not None:
+        return _parse_header_row_cli(cli_val, flag_name=flag_name)
+    if cfg_val is not None:
+        return validate_header_row(cfg_val, label=cfg_key)
+    return None
+
+
 def _load_all_tables(
     paths: List[Path],
     sheets: Optional[List[str]] = None,
     delimiter: Optional[str] = None,
     encoding: Optional[str] = None,
+    header_row: Optional[int] = None,
 ):
     tables = []
     for p in paths:
-        tables.extend(load_tables(p, sheets=sheets, delimiter=delimiter, encoding=encoding))
+        tables.extend(
+            load_tables(
+                p,
+                sheets=sheets,
+                delimiter=delimiter,
+                encoding=encoding,
+                header_row=header_row,
+            )
+        )
     return tables
 
 
@@ -96,7 +137,14 @@ def _cmd_scan(args: argparse.Namespace) -> int:
     selected_sheets = _parse_csv_arg(args.sheets) if args.sheets else None
     delimiter = _parse_delimiter_arg(args.delimiter)
     encoding = _parse_encoding_arg(args.encoding)
-    tables = _load_all_tables(paths, sheets=selected_sheets, delimiter=delimiter, encoding=encoding)
+    header_row = _parse_header_row_cli(args.header_row, flag_name="--header-row")
+    tables = _load_all_tables(
+        paths,
+        sheets=selected_sheets,
+        delimiter=delimiter,
+        encoding=encoding,
+        header_row=header_row,
+    )
     explicit_keys = _parse_csv_arg(args.keys) if args.keys else []
     shared_keys = infer_shared_keys(tables)
     effective_keys = sorted(set(explicit_keys) | set(shared_keys))
@@ -130,6 +178,8 @@ def _cmd_scan(args: argparse.Namespace) -> int:
             extra_flags += f" --delimiter {args.delimiter!r}"
         if encoding is not None:
             extra_flags += f" --encoding {encoding}"
+        if header_row is not None:
+            extra_flags += f" --header-row {header_row}"
         print(f"Suggested command: safe-table mask {sample_files} --keys {','.join(shared_keys)}{extra_flags} --out masked/")
 
     if args.fail_on_pii and any(
@@ -156,7 +206,19 @@ def _cmd_mask(args: argparse.Namespace) -> int:
     raw_enc = args.encoding if args.encoding is not None else cfg_data.get("encoding")
     delimiter = _parse_delimiter_arg(raw_delim if raw_delim is None else str(raw_delim))
     encoding = _parse_encoding_arg(raw_enc if raw_enc is None else str(raw_enc))
-    tables = _load_all_tables(paths, sheets=selected_sheets, delimiter=delimiter, encoding=encoding)
+    header_row = _resolve_header_row(
+        args.header_row,
+        cfg_data.get("header_row"),
+        flag_name="--header-row",
+        cfg_key="header_row",
+    )
+    tables = _load_all_tables(
+        paths,
+        sheets=selected_sheets,
+        delimiter=delimiter,
+        encoding=encoding,
+        header_row=header_row,
+    )
 
     keys = _parse_csv_arg(args.keys) if args.keys else list(cfg_data.get("keys", []))
     if not keys and not args.no_auto_keys:
@@ -289,7 +351,14 @@ def _cmd_unmask(args: argparse.Namespace) -> int:
     selected_sheets = _parse_csv_arg(args.sheets) if args.sheets else None
     delimiter = _parse_delimiter_arg(args.delimiter)
     encoding = _parse_encoding_arg(args.encoding)
-    tables = load_tables(src_path, sheets=selected_sheets, delimiter=delimiter, encoding=encoding)
+    header_row = _parse_header_row_cli(args.header_row, flag_name="--header-row")
+    tables = load_tables(
+        src_path,
+        sheets=selected_sheets,
+        delimiter=delimiter,
+        encoding=encoding,
+        header_row=header_row,
+    )
     cols = _parse_csv_arg(args.columns) if args.columns else None
     dest = Path(args.out)
 
@@ -336,8 +405,32 @@ def _cmd_verify(args: argparse.Namespace) -> int:
     delimiter = _parse_delimiter_arg(raw_delim if raw_delim is None else str(raw_delim))
     src_encoding = _parse_encoding_arg(raw_src_enc if raw_src_enc is None else str(raw_src_enc))
     msk_encoding = _parse_encoding_arg(raw_msk_enc if raw_msk_enc is None else str(raw_msk_enc))
-    src_tables = _load_all_tables(src_paths, sheets=selected_sheets, delimiter=delimiter, encoding=src_encoding)
-    msk_tables = _load_all_tables(msk_paths, sheets=selected_sheets, delimiter=delimiter, encoding=msk_encoding)
+    src_header_row = _resolve_header_row(
+        args.header_row,
+        cfg_data.get("header_row"),
+        flag_name="--header-row",
+        cfg_key="header_row",
+    )
+    msk_header_row = _resolve_header_row(
+        args.masked_header_row,
+        cfg_data.get("masked_header_row"),
+        flag_name="--masked-header-row",
+        cfg_key="masked_header_row",
+    )
+    src_tables = _load_all_tables(
+        src_paths,
+        sheets=selected_sheets,
+        delimiter=delimiter,
+        encoding=src_encoding,
+        header_row=src_header_row,
+    )
+    msk_tables = _load_all_tables(
+        msk_paths,
+        sheets=selected_sheets,
+        delimiter=delimiter,
+        encoding=msk_encoding,
+        header_row=msk_header_row,
+    )
 
     keys = _parse_csv_arg(args.keys) if args.keys else list(cfg_data.get("keys", []))
     if not keys and not args.no_auto_keys:
@@ -408,6 +501,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_scan.add_argument("files", nargs="+", help="Files or directories to scan")
     p_scan.add_argument("--keys", default="", help="Comma-separated join key columns")
     p_scan.add_argument("--sheets", default="", help="Comma-separated worksheet names to include for .xlsx files")
+    p_scan.add_argument("--header-row", type=str, default=None, help="Explicit 1-based physical Excel row number containing headers for .xlsx files (default: first non-empty row)")
     p_scan.add_argument("--delimiter", default=None, help="Explicit single-character delimiter for CSV/TSV files (e.g., ';', '|', '\\t'; default ',' for CSV, tab for TSV)")
     p_scan.add_argument("--encoding", default=None, help="Explicit text encoding override for CSV/TSV files (e.g., cp1252, latin-1; default strict UTF-8 with UTF-8/UTF-16 BOM support)")
     p_scan.add_argument("--format", choices=["text", "json"], default="text", help="Output format")
@@ -419,6 +513,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_mask.add_argument("--out", required=True, help="Output directory for masked tables/workbooks")
     p_mask.add_argument("--keys", default="", help="Comma-separated join keys to pseudonymize consistently across tables/sheets")
     p_mask.add_argument("--sheets", default="", help="Comma-separated worksheet names to include for .xlsx files")
+    p_mask.add_argument("--header-row", type=str, default=None, help="Explicit 1-based physical Excel row number containing headers for .xlsx files (default: first non-empty row; applies to all selected sheets)")
     p_mask.add_argument("--delimiter", default=None, help="Explicit single-character delimiter for CSV/TSV files (e.g., ';', '|', '\\t'; default ',' for CSV, tab for TSV)")
     p_mask.add_argument("--encoding", default=None, help="Explicit text encoding override for CSV/TSV input files (e.g., cp1252, latin-1; default strict UTF-8 with UTF-8/UTF-16 BOM support; outputs are written in UTF-8)")
     p_mask.add_argument("--no-auto-keys", action="store_true", help="Disable automatic inference of shared join keys")
@@ -443,6 +538,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_unmask.add_argument("--out", required=True, help="Output file path")
     p_unmask.add_argument("--columns", default="", help="Optional comma-separated subset of columns to unmask")
     p_unmask.add_argument("--sheets", default="", help="Optional comma-separated worksheet names for .xlsx files")
+    p_unmask.add_argument("--header-row", type=str, default=None, help="Explicit 1-based physical Excel row number containing headers for .xlsx files (default: first non-empty row)")
     p_unmask.add_argument("--delimiter", default=None, help="Explicit single-character delimiter for CSV/TSV files (e.g., ';', '|', '\\t'; default ',' for CSV, tab for TSV)")
     p_unmask.add_argument("--encoding", default=None, help="Explicit text encoding override for CSV/TSV input file (e.g., cp1252, latin-1; default strict UTF-8 with UTF-8/UTF-16 BOM support; output is written in UTF-8)")
     p_unmask.set_defaults(func=_cmd_unmask)
@@ -456,6 +552,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_verify.add_argument("--keep", default="", help="Comma-separated columns intentionally kept untouched")
     p_verify.add_argument("--scrub", default="", help="Extra free-text columns to include in verification")
     p_verify.add_argument("--sheets", default="", help="Comma-separated worksheet names to verify for .xlsx files")
+    p_verify.add_argument("--header-row", type=str, default=None, help="Explicit 1-based physical Excel header row number for source .xlsx workbook(s) (default: first non-empty row)")
+    p_verify.add_argument("--masked-header-row", type=str, default=None, help="Explicit 1-based physical Excel header row number for masked .xlsx workbook(s) (default: first non-empty row, typically 1)")
     p_verify.add_argument("--delimiter", default=None, help="Explicit single-character delimiter for CSV/TSV source and masked files (e.g., ';', '|', '\\t')")
     p_verify.add_argument("--encoding", default=None, help="Explicit text encoding override for CSV/TSV source files (e.g., cp1252, latin-1; default strict UTF-8 with UTF-8/UTF-16 BOM support)")
     p_verify.add_argument("--masked-encoding", default=None, help="Explicit text encoding override for CSV/TSV masked files (default strict UTF-8 with UTF-8/UTF-16 BOM support)")
