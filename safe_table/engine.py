@@ -30,6 +30,12 @@ from .detector import (
     scan_table,
 )
 from .io_utils import TableData, infer_shared_keys
+from .matcher import (
+    EntityEntry,
+    EntityMatcher,
+    is_eligible_for_free_text,
+    is_short_entity_case_sensitive,
+)
 from .numeric import (
     DEFAULT_ROUNDING,
     ParsedNumeric,
@@ -146,6 +152,7 @@ class MaskResult:
     leak_check: LeakCheckResult
     vault: Dict[str, Any]
     salt_fingerprint: str
+    warnings: List[str] = field(default_factory=list)
 
 
 MAX_JITTER_WARNINGS_PER_COL = 5
@@ -313,8 +320,12 @@ class MaskingEngine:
         self._forward: Dict[Tuple[str, str], str] = {}
         # Reverse map: masked_value -> raw_value (for reversible vault / unmask)
         self._reverse: Dict[str, str] = {}
-        # Raw -> masked lookup for inline free-text replacement (longest-first)
+        # Raw -> masked lookup (kept for backward compatibility) + typed entries for shared single-pass matcher
         self._entity_replacements: Dict[str, str] = {}
+        self._entity_entries: List[EntityEntry] = []
+        self._entity_matcher: Optional[EntityMatcher] = None
+        self._short_key_excluded_count: int = 0
+        self.warnings: List[str] = []
         # Raw sensitive values from input tables that must never be emitted as pseudonyms
         self._forbidden_raw: Set[str] = set()
 
@@ -337,7 +348,13 @@ class MaskingEngine:
             ctx.prec = 60
             return (Decimal(raw_int) / Decimal((1 << 64) - 1)) * Decimal(2) - Decimal(1)
 
-    def pseudonymize(self, category: str, value: str, key_namespace: Optional[str] = None) -> str:
+    def pseudonymize(
+        self,
+        category: str,
+        value: str,
+        key_namespace: Optional[str] = None,
+        register_for_freetext: bool = True,
+    ) -> str:
         raw = value.strip()
         if not raw:
             return value
@@ -435,8 +452,20 @@ class MaskingEngine:
 
         self._forward[cache_key] = masked
         self._reverse[masked] = raw
-        if len(raw) >= 4:
-            self._entity_replacements[raw] = masked
+        if register_for_freetext:
+            if is_eligible_for_free_text(raw):
+                self._entity_replacements[raw] = masked
+                self._entity_entries.append(
+                    EntityEntry(
+                        raw=raw,
+                        replacement=masked,
+                        category=category,
+                        case_sensitive=is_short_entity_case_sensitive(raw, category),
+                    )
+                )
+                self._entity_matcher = None
+            elif category == "key":
+                self._short_key_excluded_count += 1
         return masked
 
     def _jitter_cell(
@@ -541,26 +570,40 @@ class MaskingEngine:
                 continue
         return value
 
+    def _get_entity_matcher(self) -> EntityMatcher:
+        """Build and cache the single-pass EntityMatcher once from collected structured entities."""
+        if self._entity_matcher is None:
+            self._entity_matcher = EntityMatcher.build(self._entity_entries)
+            self.warnings = list(self._entity_matcher.warnings)
+            if self._short_key_excluded_count > 0:
+                self.warnings.append(
+                    f"Excluded {self._short_key_excluded_count} single-character declared join key(s) "
+                    "from free-text scrubbing to avoid corrupting ordinary prose (structured key columns remain masked)."
+                )
+        return self._entity_matcher
+
     def scrub_free_text(self, text: str) -> str:
         if not text:
             return text
         out = text
 
-        # 1. Replace any already-known entities (names, keys, emails) first, longest-first
-        if self._entity_replacements:
-            for raw_ent in sorted(self._entity_replacements.keys(), key=len, reverse=True):
-                if raw_ent in out:
-                    out = out.replace(raw_ent, self._entity_replacements[raw_ent])
+        # 1. Single-pass, token-bounded, case/whitespace-aware replacement of structured entities.
+        #    Newly inserted pseudonyms are never reprocessed in this pass.
+        if self._entity_entries:
+            matcher = self._get_entity_matcher()
+            out, _ = matcher.replace(out)
 
         # 2. Regex-replace remaining embedded PII patterns deterministically,
         #    skipping tokens already pseudonymized in Pass 1 (present in self._reverse).
+        #    Pass register_for_freetext=False so Pass 2 never invalidates the cached matcher.
         def _mask_if_raw(cat: str, m: re.Match) -> str:
             tok = m.group(0)
             if tok in self._reverse:
                 return tok
-            return self.pseudonymize(cat, tok)
+            return self.pseudonymize(cat, tok, register_for_freetext=False)
 
-        out = EMAIL_RE.sub(lambda m: _mask_if_raw("email", m), out)
+        if "@" in out:
+            out = EMAIL_RE.sub(lambda m: _mask_if_raw("email", m), out)
         out = SSN_RE.sub(lambda m: _mask_if_raw("ssn", m), out)
         out = IPV4_RE.sub(lambda m: _mask_if_raw("ip_address", m), out)
         out = IBAN_RE.sub(lambda m: _mask_if_raw("credit_card", m), out)
@@ -569,15 +612,17 @@ class MaskingEngine:
             tok = m.group(0)
             if DATE_ISO_RE.match(tok.strip()) or tok in self._reverse:
                 return tok
-            return self.pseudonymize("phone", tok)
+            return self.pseudonymize("phone", tok, register_for_freetext=False)
 
         out = PHONE_RE.sub(_repl_phone, out)
 
         def _repl_card(m: re.Match) -> str:
             tok = m.group(0)
+            if tok in self._reverse:
+                return tok
             digits = re.sub(r"\D", "", tok)
             if luhn_valid(digits):
-                return self.pseudonymize("credit_card", tok)
+                return self.pseudonymize("credit_card", tok, register_for_freetext=False)
             return tok
 
         out = CARD_RE.sub(_repl_card, out)
@@ -656,7 +701,11 @@ class MaskingEngine:
                 )
             )
 
-        # Pass 2: Scrub free-text columns using complete cross-table entity map + regexes
+        # Build the shared single-pass entity matcher once after Pass 1 completes
+        if self._entity_entries or self._short_key_excluded_count:
+            self._get_entity_matcher()
+
+        # Pass 2: Scrub free-text columns using the cached single-pass matcher + regexes
         for m_table in masked_tables:
             t_plan = plans[m_table.name]
             scrub_cols = [c for c, (act, _) in t_plan.items() if act == "scrub_text"]
@@ -809,6 +858,7 @@ class MaskingEngine:
             leak_check=leak_check,
             vault=vault,
             salt_fingerprint=salt_fp,
+            warnings=list(self.warnings),
         )
 
 
@@ -924,8 +974,10 @@ def verify_no_leaks(
             f"Source table/sheet '{m_name}' is missing from masked output and could not be verified."
         )
 
-    sensitive_raw: Set[str] = set()
-    short_raw_by_col: Dict[Tuple[str, str], Set[str]] = {}
+    exact_sensitive_set: Set[str] = set()
+    verify_entries: List[EntityEntry] = []
+    seen_verify_entries: Set[Tuple[str, str, bool]] = set()
+    short_exact_by_col: Dict[Tuple[str, str], Set[str]] = {}
     checked_columns: Dict[str, List[str]] = {}
     checked_free_text_columns: Dict[str, List[str]] = {}
 
@@ -953,32 +1005,43 @@ def verify_no_leaks(
                 v = row.get(col, "").strip()
                 if not v:
                     continue
-                if len(v) >= 4:
-                    sensitive_raw.add(v)
+                _, cat = t_plan.get(col, ("pseudonymize", "generic"))
+                if is_eligible_for_free_text(v):
+                    exact_sensitive_set.add(v)
+                    cs = is_short_entity_case_sensitive(v, cat)
+                    ekey = (v, cat, cs)
+                    if ekey not in seen_verify_entries:
+                        seen_verify_entries.add(ekey)
+                        verify_entries.append(
+                            EntityEntry(raw=v, replacement="", category=cat, case_sensitive=cs)
+                        )
                 else:
-                    short_raw_by_col.setdefault((s_t.name, col), set()).add(v)
+                    short_exact_by_col.setdefault((s_t.name, col), set()).add(v)
 
             for col in scrub_cols:
                 cell = row.get(col, "")
                 if not cell:
                     continue
-                for _, token in detect_pii_in_text(cell):
+                for pii_type, token in detect_pii_in_text(cell):
                     tok = token.strip()
                     if not tok:
                         continue
-                    if len(tok) >= 4:
-                        sensitive_raw.add(tok)
+                    if is_eligible_for_free_text(tok):
+                        exact_sensitive_set.add(tok)
+                        cs = is_short_entity_case_sensitive(tok, pii_type)
+                        ekey = (tok, pii_type, cs)
+                        if ekey not in seen_verify_entries:
+                            seen_verify_entries.add(ekey)
+                            verify_entries.append(
+                                EntityEntry(raw=tok, replacement="", category=pii_type, case_sensitive=cs)
+                            )
                     else:
-                        short_raw_by_col.setdefault((s_t.name, col), set()).add(tok)
+                        short_exact_by_col.setdefault((s_t.name, col), set()).add(tok)
 
-    short_value_count = sum(len(vs) for vs in short_raw_by_col.values())
-    total_checked_values = len(sensitive_raw) + short_value_count
+    short_value_count = sum(len(vs) for vs in short_exact_by_col.values())
+    total_checked_values = len(exact_sensitive_set) + short_value_count
 
-    secret_patterns = [
-        (s, re.compile(rf"(?<![A-Za-z0-9]){re.escape(s)}(?![A-Za-z0-9])"))
-        for s in sensitive_raw
-    ]
-
+    verify_matcher = EntityMatcher.build(verify_entries)
     leaks: List[Dict[str, str]] = []
 
     for m_t in masked_tables:
@@ -986,27 +1049,41 @@ def verify_no_leaks(
             for col, cell in row.items():
                 if not cell:
                     continue
-                for secret, pat in secret_patterns:
-                    if secret in cell and pat.search(cell):
-                        leaks.append(
-                            {
-                                "table": m_t.name,
-                                "row": str(r_idx),
-                                "column": col,
-                                "detail": f"Masked cell still contains exact raw value of length {len(secret)}",
-                            }
-                        )
-                        if len(leaks) >= 25:
-                            break
-                if len(leaks) >= 25:
-                    break
+                stripped = cell.strip()
+                # Fast O(1) exact set lookup for full-cell matches first
+                if stripped in exact_sensitive_set:
+                    leaks.append(
+                        {
+                            "table": m_t.name,
+                            "row": str(r_idx),
+                            "column": col,
+                            "detail": f"Masked cell still contains exact raw value of length {len(stripped)}",
+                        }
+                    )
+                    if len(leaks) >= 25:
+                        break
+                    continue
+                # Single-pass, token-bounded, case/whitespace-aware scan for embedded or variant matches
+                hit = verify_matcher.find_first(cell)
+                if hit is not None:
+                    leaks.append(
+                        {
+                            "table": m_t.name,
+                            "row": str(r_idx),
+                            "column": col,
+                            "detail": f"Masked cell still contains raw sensitive value of length {len(hit.matched_text)}",
+                        }
+                    )
+                    if len(leaks) >= 25:
+                        break
             if len(leaks) >= 25:
                 break
         if len(leaks) >= 25:
             break
 
-    if len(leaks) < 25 and short_raw_by_col:
-        for (src_name, col), short_vals in short_raw_by_col.items():
+    # Check 1-character raw values strictly within their originating structured column via O(1) set lookup
+    if len(leaks) < 25 and short_exact_by_col:
+        for (src_name, col), short_vals in short_exact_by_col.items():
             m_t = matched_tables.get(src_name)
             if m_t is None or col not in m_t.columns:
                 continue
@@ -1070,7 +1147,11 @@ def unmask_rows(
         return table, 0
 
     target_cols = set(columns) if columns else set(table.columns)
-    ordered_tokens = sorted(reverse_map.keys(), key=len, reverse=True)
+    unmask_matcher = EntityMatcher.build(
+        EntityEntry(raw=tok, replacement=orig, category="vault", case_sensitive=True)
+        for tok, orig in reverse_map.items()
+        if tok
+    )
     replacements_made = 0
     new_rows: List[Dict[str, str]] = []
 
@@ -1086,12 +1167,10 @@ def unmask_rows(
                 new_row[col] = reverse_map[val]
                 replacements_made += 1
             else:
-                updated = val
-                for tok in ordered_tokens:
-                    if tok in updated:
-                        updated = updated.replace(tok, reverse_map[tok])
-                        replacements_made += 1
-                new_row[col] = updated
+                updated, cnt = unmask_matcher.replace(val)
+                if cnt > 0:
+                    new_row[col] = updated
+                    replacements_made += cnt
         new_rows.append(new_row)
 
     return (

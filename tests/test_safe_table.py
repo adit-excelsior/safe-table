@@ -29,7 +29,9 @@ from safe_table import (
     parse_numeric,
     verify_no_leaks,
 )
+from safe_table.detector import EMAIL_RE
 from safe_table.io_utils import TableData, save_table
+from safe_table.matcher import EntityEntry, EntityMatcher
 from safe_table.report import render_json_report
 
 
@@ -2721,6 +2723,576 @@ class TestSafeTable(unittest.TestCase):
             parsed_fb = read_xlsx_sheets(no_cell_r_wb)
             self.assertEqual(parsed_fb[0][1], ["customer_id", "customer_name"])
             self.assertEqual(parsed_fb[0][2], [{"customer_id": "C001", "customer_name": "Alice Lin"}])
+
+
+
+    # ------------------------------------------------------------------
+    # v0.3.0-A Single-Pass Entity Matching, Free-Text Scrubbing & EMAIL_RE Tests
+    # ------------------------------------------------------------------
+    def test_030a_short_keys_short_names_and_token_boundaries(self):
+        # A & B & E & K: Short declared join keys (C01), short names (Bob, Li, May),
+        # strict word/underscore boundaries, and single-char key warning.
+        tbl = TableData(
+            name="short_ents.csv",
+            path=Path("short_ents.csv"),
+            fmt="csv",
+            columns=["customer_id", "full_name", "company", "agent_notes"],
+            rows=[
+                {
+                    "customer_id": "C01",
+                    "full_name": "Bob",
+                    "company": "Bill",
+                    "agent_notes": (
+                        "Spoke to Bob (C01) and c01 about AC01, C01_suffix, "
+                        "Marketing team, Billing report, and bobcat."
+                    ),
+                },
+                {
+                    "customer_id": "C001",
+                    "full_name": "Mark",
+                    "company": "IBM",
+                    "agent_notes": (
+                        "Mark met May and Li at IBM; we may follow up on C001 and C001_suffix."
+                    ),
+                },
+                {
+                    "customer_id": "X",
+                    "full_name": "May",
+                    "company": "Li",
+                    "agent_notes": "Ordinary unrelated prose with X and may and li stays safe.",
+                },
+            ],
+        )
+
+        res = MaskingEngine(MaskConfig(salt="short-030a", keys=["customer_id"])).process_tables([tbl])
+        rows = res.masked_tables[0].rows
+
+        m_c01 = rows[0]["customer_id"]
+        m_bob = rows[0]["full_name"]
+        m_c001 = rows[1]["customer_id"]
+        m_mark = rows[1]["full_name"]
+        m_ibm = rows[1]["company"]
+        m_may = rows[2]["full_name"]
+        m_li = rows[2]["company"]
+
+        # Row 0: Bob, (C01), c01 replaced; AC01, C01_suffix, Marketing, Billing, bobcat UNCHANGED
+        n0 = rows[0]["agent_notes"]
+        self.assertIn(m_bob, n0)
+        self.assertEqual(n0.count(m_c01), 2)
+        self.assertIn("AC01", n0)
+        self.assertIn("C01_suffix", n0)
+        self.assertIn("Marketing", n0)
+        self.assertIn("Billing", n0)
+        self.assertIn("bobcat", n0)
+
+        # Row 1: Mark, May, Li, IBM, C001 replaced; lowercase 'may' and 'C001_suffix' UNCHANGED
+        n1 = rows[1]["agent_notes"]
+        self.assertIn(m_mark, n1)
+        self.assertIn(m_may, n1)
+        self.assertIn(m_li, n1)
+        self.assertIn(m_ibm, n1)
+        self.assertIn(m_c001, n1)
+        self.assertIn("we may follow up", n1)
+        self.assertIn("C001_suffix", n1)
+
+        # Row 2: Single-char key 'X' masked in structured col, excluded from free text with warning
+        self.assertNotEqual(rows[2]["customer_id"], "X")
+        self.assertIn("with X and may and li", rows[2]["agent_notes"])
+        self.assertTrue(any("single-character declared join key" in w for w in res.warnings))
+        self.assertEqual(res.leak_check.status, "pass")
+
+        # Verification MUST catch unmasked short key 'C01' or 'Bob' left in free text
+        leaked_tbl = TableData(
+            name="short_ents.csv",
+            path=Path("short_ents.csv"),
+            fmt="csv",
+            columns=list(tbl.columns),
+            rows=[dict(r) for r in rows],
+        )
+        leaked_tbl.rows[0]["agent_notes"] = "Leaked standalone key (C01) here."
+        lc_key = verify_no_leaks([tbl], [leaked_tbl], config=MaskConfig(keys=["customer_id"]))
+        self.assertEqual(lc_key.status, "fail")
+        self.assertNotIn("C01", json.dumps(lc_key.leaks_found))
+
+    def test_030a_hyphenated_identifier_boundaries_and_ordinary_punctuation(self):
+        # F: Directly attached hyphenated IDs (C01-XYZ, XYZ-C01, CUST-1001-EXT, PRE-CUST-1001)
+        # must NOT be partially replaced, while standalone entities with ordinary punctuation MUST match.
+        tbl = TableData(
+            name="hyphen_ids.csv",
+            path=Path("hyphen_ids.csv"),
+            fmt="csv",
+            columns=["customer_id", "agent_notes"],
+            rows=[
+                {
+                    "customer_id": "C01",
+                    "agent_notes": (
+                        "Keep C01-XYZ and XYZ-C01 untouched; mask (C01), C01, C01. C01: C01; C01 - VIP."
+                    ),
+                },
+                {
+                    "customer_id": "CUST-1001",
+                    "agent_notes": (
+                        'Keep CUST-1001-EXT and PRE-CUST-1001 untouched; mask "CUST-1001" and [CUST-1001]!'
+                    ),
+                },
+            ],
+        )
+        res = MaskingEngine(MaskConfig(salt="hyph-salt", keys=["customer_id"])).process_tables([tbl])
+        m_c01 = res.masked_tables[0].rows[0]["customer_id"]
+        m_cust = res.masked_tables[0].rows[1]["customer_id"]
+        n0 = res.masked_tables[0].rows[0]["agent_notes"]
+        n1 = res.masked_tables[0].rows[1]["agent_notes"]
+
+        self.assertIn("C01-XYZ", n0)
+        self.assertIn("XYZ-C01", n0)
+        self.assertEqual(n0.count(m_c01), 6)
+        self.assertIn(f"({m_c01}), {m_c01}, {m_c01}. {m_c01}: {m_c01}; {m_c01} - VIP.", n0)
+
+        self.assertIn("CUST-1001-EXT", n1)
+        self.assertIn("PRE-CUST-1001", n1)
+        self.assertEqual(n1.count(m_cust), 2)
+        self.assertIn(f'"{m_cust}" and [{m_cust}]!', n1)
+
+        # Shared verification matcher agrees: C01-XYZ / CUST-1001-EXT are NOT false-flagged as leaks
+        self.assertEqual(res.leak_check.status, "pass")
+
+    def test_030a_case_and_flexible_whitespace_matching_and_verification(self):
+        # C & D & J: Case variants, multi-space variants, and repeated occurrences in one cell
+        tbl = TableData(
+            name="variants.csv",
+            path=Path("variants.csv"),
+            fmt="csv",
+            columns=["customer_id", "full_name", "agent_notes"],
+            rows=[
+                {
+                    "customer_id": "CUST-1001",
+                    "full_name": "Ananya Sharma",
+                    "agent_notes": (
+                        "Customer ANANYA SHARMA and ananya sharma and Ananya  Sharma "
+                        "and ANANYA    SHARMA called for cust-1001 and CUST-1001."
+                    ),
+                },
+            ],
+        )
+        res = MaskingEngine(MaskConfig(salt="var-salt", keys=["customer_id"])).process_tables([tbl])
+        m_id = res.masked_tables[0].rows[0]["customer_id"]
+        m_name = res.masked_tables[0].rows[0]["full_name"]
+        notes = res.masked_tables[0].rows[0]["agent_notes"]
+
+        self.assertEqual(notes.count(m_name), 4)
+        self.assertEqual(notes.count(m_id), 2)
+        self.assertNotIn("ananya", notes.lower())
+        self.assertNotIn("sharma", notes.lower())
+        self.assertNotIn("cust-1001", notes.lower())
+        self.assertEqual(res.leak_check.status, "pass")
+
+        # Verification MUST catch case or flexible-whitespace variants left unmasked in free text
+        for bad_note in (
+            "Customer ANANYA SHARMA requested refund.",
+            "Customer ananya sharma requested refund.",
+            "Customer Ananya  Sharma requested refund.",
+            "Customer ANANYA    SHARMA requested refund.",
+            "Ticket for cust-1001.",
+        ):
+            leaked = TableData(
+                name="variants.csv",
+                path=Path("variants.csv"),
+                fmt="csv",
+                columns=["customer_id", "full_name", "agent_notes"],
+                rows=[{"customer_id": m_id, "full_name": m_name, "agent_notes": bad_note}],
+            )
+            lc = verify_no_leaks([tbl], [leaked], config=MaskConfig(keys=["customer_id"]))
+            self.assertEqual(lc.status, "fail", msg=f"Missed variant: {bad_note!r}")
+            self.assertNotIn("Ananya", json.dumps(lc.leaks_found))
+            self.assertNotIn("ANANYA", json.dumps(lc.leaks_found))
+
+    def test_030a_no_cascading_replacement_and_overlapping_longest_match(self):
+        # G: Genuine single-pass replacement prevents cascading double-replacement
+        # (reproduces the exact salt 'cas-5' case where Acme Corp -> 'Harborline Tech' and 'Tech' is a raw entity)
+        t_cascade = TableData(
+            name="cascade.csv",
+            path=Path("cascade.csv"),
+            fmt="csv",
+            columns=["customer_id", "full_name", "company", "agent_notes"],
+            rows=[
+                {
+                    "customer_id": "CUST-1",
+                    "full_name": "Ananya Sharma",
+                    "company": "Tech",
+                    "agent_notes": "Ananya Sharma works at Acme Corp.",
+                },
+                {
+                    "customer_id": "CUST-2",
+                    "full_name": "Maya",
+                    "company": "Acme Corp",
+                    "agent_notes": "Contact Maya at Tech.",
+                },
+            ],
+        )
+        res_cas = MaskingEngine(MaskConfig(salt="cas-5", keys=["customer_id"])).process_tables([t_cascade])
+        m_name0 = res_cas.masked_tables[0].rows[0]["full_name"]
+        m_acme = res_cas.masked_tables[0].rows[1]["company"]
+        m_tech = res_cas.masked_tables[0].rows[0]["company"]
+        m_maya = res_cas.masked_tables[0].rows[1]["full_name"]
+        # Confirm this salt actually generates a pseudonym containing 'Tech'
+        self.assertIn("Tech", m_acme)
+        # Note 0 MUST contain the exact intact pseudonym m_acme (not corrupted by replacing 'Tech' inside it)
+        self.assertEqual(res_cas.masked_tables[0].rows[0]["agent_notes"], f"{m_name0} works at {m_acme}.")
+        self.assertEqual(res_cas.masked_tables[0].rows[1]["agent_notes"], f"Contact {m_maya} at {m_tech}.")
+
+        # H: Deterministic leftmost-longest precedence on overlapping entities
+        matcher = EntityMatcher.build(
+            [
+                EntityEntry("Acme", "ORG_SHORT", "company"),
+                EntityEntry("Acme Corp", "ORG_MED", "company"),
+                EntityEntry("Acme Corp Global", "ORG_LONG", "company"),
+            ]
+        )
+        replaced, cnt = matcher.replace("Acme Corp Global acquired Acme Corp and Acme today.")
+        self.assertEqual(cnt, 3)
+        self.assertEqual(replaced, "ORG_LONG acquired ORG_MED and ORG_SHORT today.")
+
+    def test_030a_normalisation_collisions_deterministic_and_privacy_safe(self):
+        # I: Two distinct raw entities colliding after case/whitespace normalisation:
+        # "John  Smith" and "john smith" -> exact matches keep their own pseudonym,
+        # unseen variant "JOHN SMITH" resolves deterministically independent of input row order,
+        # and a privacy-safe warning is surfaced without leaking raw names.
+        rows_a = [
+            {"customer_id": "CUST-1", "full_name": "John  Smith", "agent_notes": "Exact: John  Smith | Other: john smith | Variant: JOHN SMITH"},
+            {"customer_id": "CUST-2", "full_name": "john smith", "agent_notes": "Only variant: JOHN    SMITH"},
+        ]
+        rows_b = list(reversed(rows_a))
+
+        res_a = MaskingEngine(MaskConfig(salt="col-salt", keys=["customer_id"])).process_tables(
+            [TableData("c.csv", Path("c.csv"), "csv", ["customer_id", "full_name", "agent_notes"], rows_a)]
+        )
+        res_b = MaskingEngine(MaskConfig(salt="col-salt", keys=["customer_id"])).process_tables(
+            [TableData("c.csv", Path("c.csv"), "csv", ["customer_id", "full_name", "agent_notes"], rows_b)]
+        )
+
+        # Warnings emitted and privacy-safe (no raw PII)
+        self.assertTrue(any("normalisation collision" in w for w in res_a.warnings))
+        for w in res_a.warnings:
+            self.assertNotIn("John", w)
+            self.assertNotIn("Smith", w)
+            self.assertNotIn("john", w)
+
+        m_double = res_a.masked_tables[0].rows[0]["full_name"]
+        m_lower = res_a.masked_tables[0].rows[1]["full_name"]
+        self.assertNotEqual(m_double, m_lower)
+
+        # Exact matches inside free text retain their own pseudonyms
+        note0 = res_a.masked_tables[0].rows[0]["agent_notes"]
+        self.assertIn(f"Exact: {m_double}", note0)
+        self.assertIn(f"Other: {m_lower}", note0)
+
+        # Unseen variant resolves identically regardless of input row encounter order
+        var_a = res_a.masked_tables[0].rows[1]["agent_notes"]
+        var_b = res_b.masked_tables[0].rows[0]["agent_notes"]
+        self.assertEqual(var_a, var_b)
+
+        # Verify CLI surfaces collision warning on stderr without leaking raw names
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_p = Path(tmp)
+            src = tmp_p / "coll.csv"
+            src.write_text(
+                "customer_id,full_name,agent_notes\n"
+                "CUST-1,John  Smith,Variant JOHN SMITH\n"
+                "CUST-2,john smith,Another note\n",
+                encoding="utf-8",
+            )
+            out_buf, err_buf = io.StringIO(), io.StringIO()
+            with redirect_stdout(out_buf), redirect_stderr(err_buf):
+                rc = cli.main(["mask", str(src), "--keys", "customer_id", "--salt", "col-salt", "--out", str(tmp_p / "m")])
+            self.assertEqual(rc, 0)
+            self.assertIn("normalisation collision", err_buf.getvalue())
+            self.assertNotIn("John", err_buf.getvalue())
+            self.assertNotIn("Smith", err_buf.getvalue())
+
+    def test_030a_end_to_end_mask_scrub_vault_and_unmask_reversibility(self):
+        # L: Full end-to-end CLI workflow proving unmask reversibility for structured columns,
+        # short keys, short names, overlapping entities, repeated occurrences, canonical
+        # restoration of case/whitespace variants, hyphenated boundaries, and no cascading edits.
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_p = Path(tmp)
+            src_csv = tmp_p / "e2e_scrub.csv"
+            out_dir = tmp_p / "masked"
+            vault_p = tmp_p / "vault.json"
+            restored_csv = tmp_p / "restored.csv"
+
+            src_csv.write_text(
+                "customer_id,full_name,company,agent_notes\n"
+                'C01,Ananya Sharma,OrbitSoft,"Ananya Sharma (C01) and ANANYA  SHARMA called about Acme Corp, C01-XYZ, and Marketing."\n'
+                'CUST-1001,Bob,Acme Corp,"Bob met Ananya Sharma at Acme Corp Global; CUST-1001 and CUST-1001-EXT noted."\n'
+                'CUST-1002,Mark,Acme Corp Global,"Repeated Mark and Mark reviewed Billing for Acme Corp Global and C01."\n',
+                encoding="utf-8",
+            )
+
+            # 1-4. Mask structured PII, scrub free text, write vault
+            m_out = io.StringIO()
+            with redirect_stdout(m_out):
+                rc_m = cli.main(
+                    [
+                        "mask", str(src_csv),
+                        "--keys", "customer_id",
+                        "--salt", "e2e-030a-salt",
+                        "--out", str(out_dir),
+                        "--vault", str(vault_p),
+                    ]
+                )
+            self.assertEqual(rc_m, 0)
+            self.assertIn("PASS", m_out.getvalue())
+
+            # 5. Inspect masked output: no raw PII leaked, unrelated text preserved
+            masked_tbl = load_table(out_dir / "e2e_scrub.csv")
+            self.assertIn("C01-XYZ", masked_tbl.rows[0]["agent_notes"])
+            self.assertIn("Marketing", masked_tbl.rows[0]["agent_notes"])
+            self.assertIn("CUST-1001-EXT", masked_tbl.rows[1]["agent_notes"])
+            self.assertIn("Billing", masked_tbl.rows[2]["agent_notes"])
+
+            # Verify CLI passes cleanly
+            with redirect_stdout(io.StringIO()):
+                rc_v = cli.main(
+                    [
+                        "verify",
+                        "--source", str(src_csv),
+                        "--masked", str(out_dir / "e2e_scrub.csv"),
+                        "--keys", "customer_id",
+                    ]
+                )
+            self.assertEqual(rc_v, 0)
+
+            # 6-7. Unmask and compare restored structured values & free-text entities
+            with redirect_stdout(io.StringIO()):
+                rc_u = cli.main(
+                    [
+                        "unmask", str(out_dir / "e2e_scrub.csv"),
+                        "--vault", str(vault_p),
+                        "--out", str(restored_csv),
+                    ]
+                )
+            self.assertEqual(rc_u, 0)
+            restored = load_table(restored_csv)
+
+            self.assertEqual(restored.rows[0]["customer_id"], "C01")
+            self.assertEqual(restored.rows[0]["full_name"], "Ananya Sharma")
+            self.assertEqual(restored.rows[0]["company"], "OrbitSoft")
+            self.assertEqual(restored.rows[1]["customer_id"], "CUST-1001")
+            self.assertEqual(restored.rows[1]["full_name"], "Bob")
+            self.assertEqual(restored.rows[1]["company"], "Acme Corp")
+            self.assertEqual(restored.rows[2]["customer_id"], "CUST-1002")
+            self.assertEqual(restored.rows[2]["full_name"], "Mark")
+            self.assertEqual(restored.rows[2]["company"], "Acme Corp Global")
+
+            # Free-text restoration: canonical structured entity form restored, unrelated text intact
+            self.assertEqual(
+                restored.rows[0]["agent_notes"],
+                "Ananya Sharma (C01) and Ananya Sharma called about Acme Corp, C01-XYZ, and Marketing.",
+            )
+            self.assertEqual(
+                restored.rows[1]["agent_notes"],
+                "Bob met Ananya Sharma at Acme Corp Global; CUST-1001 and CUST-1001-EXT noted.",
+            )
+            self.assertEqual(
+                restored.rows[2]["agent_notes"],
+                "Repeated Mark and Mark reviewed Billing for Acme Corp Global and C01.",
+            )
+
+            # Dedicated cascading-hazard reversibility check: salt 'cas-5' maps Acme Corp -> 'Harborline Tech'
+            # while 'Tech' is also a raw entity; single-pass scrubbing keeps 'Harborline Tech' intact and
+            # vault unmasking restores both 'Acme Corp' and 'Tech' accurately.
+            cas_tbl = TableData(
+                name="cas_rt.csv",
+                path=Path("cas_rt.csv"),
+                fmt="csv",
+                columns=["customer_id", "company", "agent_notes"],
+                rows=[
+                    {"customer_id": "C1", "company": "Tech", "agent_notes": "Partner Acme Corp met Tech."},
+                    {"customer_id": "C2", "company": "Acme Corp", "agent_notes": "Follow up with Acme Corp."},
+                ],
+            )
+            cas_res = MaskingEngine(MaskConfig(salt="cas-5", keys=["customer_id"])).process_tables([cas_tbl])
+            m_acme = cas_res.masked_tables[0].rows[1]["company"]
+            m_tech = cas_res.masked_tables[0].rows[0]["company"]
+            self.assertIn("Tech", m_acme)
+            self.assertEqual(cas_res.masked_tables[0].rows[0]["agent_notes"], f"Partner {m_acme} met {m_tech}.")
+            cas_unmasked, _ = unmask_rows(cas_res.masked_tables[0], cas_res.vault)
+            self.assertEqual(cas_unmasked.rows[0]["agent_notes"], "Partner Acme Corp met Tech.")
+            self.assertEqual(cas_unmasked.rows[1]["agent_notes"], "Follow up with Acme Corp.")
+
+    def test_030a_email_regex_functional_and_adversarial_scaling(self):
+        import time
+
+        # Functional valid cases (ordinary, plus addressing, underscores, subdomains, punctuation boundaries)
+        valid_text = (
+            "Reach sarah@example.com, (ananya.sharma+vip@northwind-demo.example), "
+            "_admin_01@sub.mail.co.uk; or mailto:user-1%tag@a-b.io!"
+        )
+        self.assertEqual(
+            EMAIL_RE.findall(valid_text),
+            [
+                "sarah@example.com",
+                "ananya.sharma+vip@northwind-demo.example",
+                "_admin_01@sub.mail.co.uk",
+                "user-1%tag@a-b.io",
+            ],
+        )
+
+        # Invalid cases (leading dot, repeated dots, malformed domains)
+        invalid_text = (
+            "Bad: .leading@example.com, user@.com, user@domain..com, "
+            "user@localhost, @example.com, user@domain.c, plain/path/file.txt"
+        )
+        self.assertEqual(EMAIL_RE.findall(invalid_text), [])
+
+        # Adversarial scaling test: compare 10x input growth (20,000 -> 200,000 chars)
+        # Quadratic O(N^2) grows ~100x on 10x input; linear O(N) grows ~10x.
+        # Assert scaling ratio stays far below quadratic (< 35x) on repeated runs.
+        for label, builder in [
+            ("no_at_repeated_dots", lambda n: "a." * (n // 2)),
+            ("at_plus_malformed_domain", lambda n: "a@" + ("b." * (n // 2)) + "!"),
+        ]:
+            s_small = builder(20_000)
+            s_large = builder(200_000)
+
+            t0 = time.perf_counter()
+            for _ in range(3):
+                self.assertEqual(EMAIL_RE.findall(s_small), [])
+            dt_small = (time.perf_counter() - t0) / 3.0
+
+            t1 = time.perf_counter()
+            for _ in range(3):
+                self.assertEqual(EMAIL_RE.findall(s_large), [])
+            dt_large = (time.perf_counter() - t1) / 3.0
+
+            ratio = dt_large / max(dt_small, 1e-6)
+            self.assertLess(
+                ratio,
+                35.0,
+                msg=f"EMAIL_RE scaling on {label} looks super-linear: 20k={dt_small*1000:.2f}ms, 200k={dt_large*1000:.2f}ms, ratio={ratio:.1f}x",
+            )
+
+
+
+    def test_030a1_single_token_name_company_case_sensitive_and_warning_free(self):
+        import warnings
+
+        # A, B, C, D, E: Conservative case-sensitive policy for single-token person_name & company
+        # (Mark, Bill) while retaining case/whitespace-insensitive matching for multi-word names
+        # (Ananya Sharma, Acme Corp), verification consistency, and vault unmask reversibility.
+        tbl = TableData(
+            name="single_token_policy.csv",
+            path=Path("single_token_policy.csv"),
+            fmt="csv",
+            columns=["customer_id", "full_name", "company", "agent_notes"],
+            rows=[
+                {
+                    "customer_id": "CUST-101",
+                    "full_name": "Mark",
+                    "company": "Bill",
+                    "agent_notes": (
+                        "Please mark this ticket as urgent. Mark reviewed the ticket for Marketing. "
+                        "Please pay the bill before Friday. Bill approved the payment for Billing."
+                    ),
+                },
+                {
+                    "customer_id": "CUST-102",
+                    "full_name": "Ananya Sharma",
+                    "company": "Acme Corp",
+                    "agent_notes": (
+                        "Multi-word variants: ANANYA SHARMA, ananya sharma, Ananya  Sharma at acme  corp."
+                    ),
+                },
+            ],
+        )
+
+        cfg = MaskConfig(salt="a1-policy-salt", keys=["customer_id"])
+        res = MaskingEngine(cfg).process_tables([tbl])
+        rows = res.masked_tables[0].rows
+
+        m_mark = rows[0]["full_name"]
+        m_bill = rows[0]["company"]
+        m_ananya = rows[1]["full_name"]
+        m_acme = rows[1]["company"]
+
+        # A & B: Lowercase 'mark' and 'bill' (and Marketing/Billing) stay untouched; exact 'Mark' & 'Bill' replaced
+        n0 = rows[0]["agent_notes"]
+        self.assertEqual(
+            n0,
+            f"Please mark this ticket as urgent. {m_mark} reviewed the ticket for Marketing. "
+            f"Please pay the bill before Friday. {m_bill} approved the payment for Billing.",
+        )
+
+        # C: Multi-word person_name & company still match all case and whitespace variants
+        n1 = rows[1]["agent_notes"]
+        self.assertEqual(
+            n1,
+            f"Multi-word variants: {m_ananya}, {m_ananya}, {m_ananya} at {m_acme}.",
+        )
+
+        # D1: Verification PASSES when lowercase English words 'mark' and 'bill' remain in prose
+        self.assertEqual(res.leak_check.status, "pass")
+        self.assertTrue(res.leak_check.passed)
+
+        # D2: Verification FAILS when exact-case 'Mark' or 'Bill' remains unmasked in free text
+        for leaked_note, label in [
+            ("Please mark this ticket as urgent. Mark reviewed the ticket.", "exact_Mark"),
+            ("Please pay the bill before Friday. Bill approved the payment.", "exact_Bill"),
+            ("Escalated for ANANYA SHARMA today.", "multiword_upper"),
+            ("Escalated for Ananya  Sharma today.", "multiword_spaces"),
+        ]:
+            leaked_tbl = TableData(
+                name="single_token_policy.csv",
+                path=Path("single_token_policy.csv"),
+                fmt="csv",
+                columns=list(tbl.columns),
+                rows=[
+                    dict(rows[0], agent_notes=leaked_note),
+                    dict(rows[1]),
+                ],
+            )
+            lc = verify_no_leaks([tbl], [leaked_tbl], config=cfg)
+            self.assertEqual(lc.status, "fail", msg=f"verify_no_leaks missed {label}")
+
+        # D3: Verification PASSES when only ordinary lowercase 'mark' and 'bill' appear
+        clean_prose_tbl = TableData(
+            name="single_token_policy.csv",
+            path=Path("single_token_policy.csv"),
+            fmt="csv",
+            columns=list(tbl.columns),
+            rows=[
+                dict(rows[0], agent_notes="Please mark this ticket and pay the bill."),
+                dict(rows[1]),
+            ],
+        )
+        lc_clean = verify_no_leaks([tbl], [clean_prose_tbl], config=cfg)
+        self.assertEqual(lc_clean.status, "pass")
+
+        # E: Unmask reversibility restores exact-case Mark, Bill, and canonical Ananya Sharma / Acme Corp
+        restored, count = unmask_rows(res.masked_tables[0], res.vault)
+        self.assertGreaterEqual(count, 10)
+        self.assertEqual(restored.rows[0]["full_name"], "Mark")
+        self.assertEqual(restored.rows[0]["company"], "Bill")
+        self.assertEqual(
+            restored.rows[0]["agent_notes"],
+            "Please mark this ticket as urgent. Mark reviewed the ticket for Marketing. "
+            "Please pay the bill before Friday. Bill approved the payment for Billing.",
+        )
+        self.assertEqual(
+            restored.rows[1]["agent_notes"],
+            "Multi-word variants: Ananya Sharma, Ananya Sharma, Ananya Sharma at Acme Corp.",
+        )
+
+        # Section 4: Compiling safe_table/matcher.py emits zero SyntaxWarning or DeprecationWarning
+        matcher_file = self.examples_dir.parent / "safe_table" / "matcher.py"
+        matcher_src = matcher_file.read_text(encoding="utf-8")
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            compile(matcher_src, str(matcher_file), "exec")
+        escape_warnings = [
+            w for w in caught if issubclass(w.category, (SyntaxWarning, DeprecationWarning))
+        ]
+        self.assertEqual(escape_warnings, [])
 
 
 if __name__ == "__main__":

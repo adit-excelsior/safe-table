@@ -349,6 +349,21 @@ Any flag passed directly on the command line (such as `--style token`, `--header
 
 ---
 
+#### Free-Text Scrubbing & Single-Pass Entity Matching
+
+In Pass 2, `safe-table` builds a single-pass tokenized prefix-trie matcher once from all structured entities masked in Pass 1 and applies it (followed by standard PII regexes) across free-text columns:
+
+* **Single-pass leftmost-longest replacement:** Scanning advances past every matched span so newly generated pseudonyms are never reprocessed if they happen to contain another raw entity name. When entities overlap (for example `Acme` and `Acme Corp`), the longest match wins deterministically.
+* **Case and internal-whitespace normalisation:** Multi-token `person_name` and `company` entities (such as `Ananya Sharma` or `Acme Corp`), declared digit-bearing join keys of length `>= 2` (such as `C01` or `CUST-1001`), and other non-name/company entities of length `>= 4` (emails, phones, addresses, SSNs) match case-insensitively and across flexible internal whitespace (`ANANYA SHARMA`, `ananya sharma`, `Ananya  Sharma`) using the same deterministic pseudonym.
+* **Conservative single-token and short-entity policy:**
+  * Single-token `person_name` and `company` entities of any length (such as `Mark`, `Bill`, `Bob`, `Li`, `May`) use **case-sensitive** matching by default with strict token and identifier boundaries so ordinary English prose words (like `"mark"` in `"Please mark this ticket as urgent"` or `"bill"` in `"Please pay the bill"`) are not corrupted. Trade-off: case variants of a single-token name or company that differ from the structured casing (for example `MARK` or `mark` when the structured value is `Mark`) remain untouched in free text, while exact structured occurrences (`Mark`, `Bill`) are scrubbed and verified consistently.
+  * Short 2-3 character pure-letter values in other categories also require case-sensitive matching with strict token boundaries.
+  * Single-character values (`len == 1`) are masked and verified in their structured columns, but excluded from free-text scrubbing (with a warning for single-character declared join keys) to avoid corrupting ordinary text.
+* **Strict token and identifier boundaries:** Contiguous Unicode word/underscore tokenization prevents substring corruption (`Mark` never alters `Marketing`, `Bill` never alters `Billing`, `C001` never alters `C001_suffix`, `C01` never alters `AC01`). Directly attached hyphenated extensions are also protected (`C01` never alters `C01-XYZ` or `XYZ-C01`; `CUST-1001` never alters `CUST-1001-EXT`), while ordinary punctuation around standalone entities (`(C01)`, `C01,`, `C01.`, `C01:`, `C01;`, `C01 - VIP`) matches normally.
+* **Normalisation collisions:** If two distinct raw structured entities collapse to the same case/whitespace key (for example `"John  Smith"` and `"john smith"`), exact text matches retain their own pseudonym, ambiguous variants resolve deterministically (preferring declared join keys), and a privacy-safe warning is emitted without exposing raw values.
+* **Vault unmasking reversibility:** `unmask` also runs single-pass token-bounded replacement. Because the vault stores one canonical `masked -> original` mapping per pseudonym, unmasking restores the canonical structured entity form (for example `"Ananya Sharma"`), not the original free-text uppercase or extra-space styling.
+* **Email regex scope & performance:** `EMAIL_RE` matches standard ASCII email addresses (including plus addressing, underscores, and subdomains) with linear-time scanning on long malformed inputs and a cheap `@` pre-filter; it rejects leading/repeated dots and malformed domains, and does not attempt universal RFC 5322 or internationalised Unicode email validation.
+
 #### Numeric Jitter Precision, Rounding & Locale Handling
 
 * **Exact `Decimal` arithmetic (`ROUND_HALF_EVEN`):** Numeric parsing, multiplicative jitter, rounding, formatting, and audit sum calculations run inside an isolated Python `decimal.Decimal` context using banker's rounding (`ROUND_HALF_EVEN`). Rounded negative zero (`-$0.00`, `($0.00)`) is normalized to positive zero (`$0.00`).

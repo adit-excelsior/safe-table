@@ -2,6 +2,14 @@
 
 All notable changes to `safe-table` will be documented in this file.
 
+## [Unreleased]
+### Added
+- **Shared single-pass entity matcher (`safe_table/matcher.py`):** Added a pure standard-library tokenized prefix-trie matcher (`EntityMatcher`) built once per run and shared across free-text scrubbing (`scrub_free_text()`), leak-verification text matching (`verify_no_leaks()`), and vault unmasking (`unmask_rows()`). Supports leftmost-longest non-overlapping single-pass replacement, case-insensitive matching, flexible internal whitespace matching for multi-word entities, strict Unicode word/underscore and hyphenated-identifier boundaries, and deterministic normalisation-collision resolution with privacy-safe warnings surfaced on `MaskResult.warnings` and CLI `stderr`.
+
+### Fixed
+- **Free-text scrubbing correctness (`safe_table/engine.py`, `safe_table/matcher.py`):** Fixed substring corruption of ordinary words (e.g., `Mark` in `Marketing`, `Bill` in `Billing`, `C001` in `C001_suffix`, `C01` in `AC01`, `C01` in `C01-XYZ`, `CUST-1001` in `CUST-1001-EXT`), eliminated cascading double-replacement when a generated pseudonym contains another raw entity, enforced conservative case-sensitive matching by default for single-token `person_name` and `company` values (preventing false positives on ordinary English words like `mark` and `bill`), enabled safe token-bounded matching for 2-3 character digit-bearing join keys, and matched case and internal-whitespace variants consistently for multi-token names/companies and eligible identifiers across scrubbing and verification.
+- **Email regex performance hardening (`safe_table/detector.py`):** Replaced `EMAIL_RE` with a linear-time pattern using a negative lookbehind on local-part characters and structured domain labels plus cheap `"@" in text` pre-filters, eliminating quadratic O(N^2) backtracking on long malformed strings without `@` or with malformed domains.
+
 ## [0.2.4] - 2026-12-23
 ### Added
 - **Explicit 1-based Excel header-row selection (`safe_table/xlsx_io.py`, `safe_table/io_utils.py`, `safe_table/cli.py`):** Added optional `header_row` parameter to `read_xlsx_sheets()`, `load_tables()`, and `load_table()` (applies to `.xlsx` files only; CSV, TSV, JSON, and JSONL behavior is unchanged). Preserves actual physical worksheet row numbers via the OOXML `<row r="...">` attribute with sequential row-order fallback when `r` is absent, excludes rows before the selected header, and fails with a clear `ValueError` rather than falling back silently when the selected row is missing, blank, empty, or invalid (non-integer, boolean, zero, or negative).

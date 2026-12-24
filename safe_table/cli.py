@@ -313,6 +313,10 @@ def _cmd_mask(args: argparse.Namespace) -> int:
                 for w in js.warnings:
                     print(f"  Warning: {w}", file=sys.stderr)
 
+    if result.warnings:
+        for w in result.warnings:
+            print(f"  Warning: {w}", file=sys.stderr)
+
     lc = result.leak_check
     if lc.status == "pass":
         print(
