@@ -43,14 +43,14 @@ python -m safe_table scan examples/
 python -m safe_table mask examples/ --keys customer_id --jitter-amounts 0.05 --shift-dates 14 --out masked/ --vault .safe-table-vault.json --report audit_report.html
 
 # 3. Run standalone post-masking verification with matching policy/keys
-python -m safe_table verify --source examples/ --masked masked/ --keys customer_id
+python -m safe_table verify --source examples/ --masked masked/ --keys customer_id --vault .safe-table-vault.json
 
 # 4. After analyzing masked/ in your LLM or notebook, map results back locally
 python -m safe_table unmask masked/customers.csv --vault .safe-table-vault.json --out restored_customers.csv
 
 # Multi-sheet Excel (.xlsx) works offline with zero extra packages:
 python -m safe_table mask examples/crm_export.xlsx --keys customer_id --jitter-amounts 0.05 --shift-dates 14 --out masked_xlsx/ --vault .safe-table-vault.json --report audit_report.html
-python -m safe_table verify --source examples/crm_export.xlsx --masked masked_xlsx/crm_export.xlsx --keys customer_id
+python -m safe_table verify --source examples/crm_export.xlsx --masked masked_xlsx/crm_export.xlsx --keys customer_id --vault .safe-table-vault.json
 python -m safe_table unmask masked_xlsx/crm_export.xlsx --vault .safe-table-vault.json --out restored_crm_export.xlsx
 ```
 

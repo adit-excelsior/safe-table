@@ -88,7 +88,7 @@ safe-table mask examples/   --config examples/policy.json   --out masked/   --va
 Pass the same `--config` (or `--keys`/`--mask`/`--scrub`) used during `mask` so all intended columns are verified:
 
 ```bash
-safe-table verify --source examples/ --masked masked/ --config examples/policy.json
+safe-table verify --source examples/ --masked masked/ --config examples/policy.json --vault .safe-table-vault.json
 ```
 
 Expected output:
@@ -257,7 +257,7 @@ Business exports from Excel, ERP systems, and European CRMs frequently use legac
     ```bash
     safe-table scan export_eu.csv --delimiter ';' --encoding cp1252
     safe-table mask export_eu.csv --delimiter ';' --encoding cp1252 --number-format comma --jitter-amounts 0.05 --out masked/ --vault .safe-table-vault.json
-    safe-table verify --source export_eu.csv --masked masked/export_eu.csv --delimiter ';' --encoding cp1252
+    safe-table verify --source export_eu.csv --masked masked/export_eu.csv --delimiter ';' --encoding cp1252 --vault .safe-table-vault.json
     safe-table unmask masked/export_eu.csv --delimiter ';' --vault .safe-table-vault.json --out restored_eu.csv
     ```
 * **Delimiters:** `.csv` defaults to `,` and `.tsv` defaults to tab (`\t`). For `;`, `|`, or another single-character delimiter, pass `--delimiter` (for example `--delimiter ';'`, `--delimiter '|'`, or `--delimiter '\t'` for tab on a `.csv` extension) or set `"delimiter": ";"` in `policy.json`. Use the same delimiter setting across `scan`, `mask`, `verify`, and `unmask`:
@@ -290,7 +290,7 @@ safe-table scan examples/crm_export.xlsx
 safe-table mask examples/crm_export.xlsx --keys customer_id --jitter-amounts 0.05 --shift-dates 14 --out masked_xlsx/ --vault .safe-table-vault.json --report audit_report.html
 
 # Run scoped post-masking verification across all sheets
-safe-table verify --source examples/crm_export.xlsx --masked masked_xlsx/crm_export.xlsx --keys customer_id
+safe-table verify --source examples/crm_export.xlsx --masked masked_xlsx/crm_export.xlsx --keys customer_id --vault .safe-table-vault.json
 
 # Unmask a multi-sheet Excel output locally
 safe-table unmask masked_xlsx/crm_export.xlsx --vault .safe-table-vault.json --out restored_crm_export.xlsx
@@ -306,7 +306,7 @@ Many business Excel exports include a report title, merged banner, or blank rows
   ```bash
   safe-table scan sales_report.xlsx --header-row 3
   safe-table mask sales_report.xlsx --header-row 3 --keys customer_id --out masked/ --vault .safe-table-vault.json
-  safe-table verify --source sales_report.xlsx --masked masked/sales_report.xlsx --header-row 3 --masked-header-row 1 --keys customer_id
+  safe-table verify --source sales_report.xlsx --masked masked/sales_report.xlsx --header-row 3 --masked-header-row 1 --keys customer_id --vault .safe-table-vault.json
   safe-table unmask masked/sales_report.xlsx --header-row 1 --vault .safe-table-vault.json --out restored_sales_report.xlsx
   ```
 * **Current Excel limitations:** One `header_row` applies uniformly to all selected sheets in a workbook (per-sheet header mapping and multi-row header flattening are not supported). The writer reconstructs a simplified tabular `.xlsx` workbook: pre-header title/metadata rows, formulas (only cached values are read), charts, pivot tables, comments, merged cells, conditional formatting, custom number formats, macros, and hidden sheet states are not preserved.
