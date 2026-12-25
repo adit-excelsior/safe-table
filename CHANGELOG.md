@@ -3,6 +3,8 @@
 All notable changes to `safe-table` will be documented in this file.
 
 ## [Unreleased]
+
+## [0.3.0] - 2026-12-26
 ### Changed
 - **Stricter verification `FAIL` vs `INCONCLUSIVE` semantics (`safe_table/engine.py`, `safe_table/cli.py`):** Confirmed structural integrity failures - including missing expected masked tables or worksheets, unexpected extra masked tables or worksheets, row-count mismatches (empty, truncated, or extra rows), missing or unexpected columns (both sensitive and non-sensitive), column-order changes, and duplicate column names - now return `FAIL` (CLI `verify` exit code `1`) with structured failure details in `LeakCheckResult.structural_issues`. `INCONCLUSIVE` (exit code `2`) is reserved for ambiguous/duplicate table identities, ambiguous multi-workbook renames, zero inspected sensitive columns or values, and skipped configured sensitive columns.
 

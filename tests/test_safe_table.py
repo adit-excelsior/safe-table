@@ -717,11 +717,12 @@ class TestSafeTable(unittest.TestCase):
 
     def test_version_and_readme_pypi_urls_clean(self):
         repo_root = self.examples_dir.parent
-        self.assertEqual(safe_table.__version__, "0.2.4")
+        self.assertEqual(safe_table.__version__, "0.3.0")
         pyproj = (repo_root / "pyproject.toml").read_text(encoding="utf-8")
-        self.assertIn('version = "0.2.4"', pyproj)
+        self.assertIn('version = "0.3.0"', pyproj)
         changelog = (repo_root / "CHANGELOG.md").read_text(encoding="utf-8")
         self.assertIn("## [0.2.3]", changelog)
+        self.assertIn("## [0.3.0]", changelog)
         self.assertIn("## [0.2.4]", changelog)
         readme = (repo_root / "README.md").read_text(encoding="utf-8")
         self.assertIn("## Known Limitations and Security Considerations", readme)
