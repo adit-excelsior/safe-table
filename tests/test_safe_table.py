@@ -529,8 +529,9 @@ class TestSafeTable(unittest.TestCase):
                 rc_v = cli.main(
                     ["verify", "--source", str(self.examples_dir), "--masked", str(out_dir), "--keys", "customer_id"]
                 )
-            self.assertEqual(rc_v, 2)
-            self.assertIn("INCONCLUSIVE:", err.getvalue())
+            self.assertEqual(rc_v, 1)
+            self.assertIn("FAIL:", err.getvalue())
+            self.assertIn("Structural failure:", err.getvalue())
             self.assertIn("missing from masked output", err.getvalue())
 
             err2 = io.StringIO()
@@ -3293,6 +3294,1149 @@ class TestSafeTable(unittest.TestCase):
             w for w in caught if issubclass(w.category, (SyntaxWarning, DeprecationWarning))
         ]
         self.assertEqual(escape_warnings, [])
+
+
+
+    # ------------------------------------------------------------------
+    # v0.3.0-B.1 Table Identity, Structural Integrity & Status Semantics Tests
+    # ------------------------------------------------------------------
+    def test_030b_duplicate_source_basename_rejected_before_mask_output(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_p = Path(tmp)
+            dir_a = tmp_p / "dir_a"
+            dir_b = tmp_p / "dir_b"
+            out_dir = tmp_p / "masked_out"
+            dir_a.mkdir()
+            dir_b.mkdir()
+            secret_email = "private.dup.user@corp.example"
+            (dir_a / "customers.csv").write_text(
+                f"customer_id,email\nCUST-1,{secret_email}\n", encoding="utf-8"
+            )
+            (dir_b / "customers.csv").write_text(
+                "customer_id,tier\nCUST-2,Gold\n", encoding="utf-8"
+            )
+
+            # CLI mask must fail cleanly BEFORE creating out_dir or writing colliding outputs
+            err_buf = io.StringIO()
+            with redirect_stderr(err_buf):
+                rc = cli.main(
+                    [
+                        "mask",
+                        str(dir_a / "customers.csv"),
+                        str(dir_b / "customers.csv"),
+                        "--keys", "customer_id",
+                        "--out", str(out_dir),
+                    ]
+                )
+            self.assertEqual(rc, 2)
+            self.assertFalse(out_dir.exists())
+            err_txt = err_buf.getvalue()
+            self.assertIn("Duplicate source table/sheet identity 'customers.csv'", err_txt)
+            self.assertNotIn(secret_email, err_txt)
+
+            # Python API MaskingEngine.process_tables() and build_column_plans() also fail fast
+            t_a = load_table(dir_a / "customers.csv")
+            t_b = load_table(dir_b / "customers.csv")
+            with self.assertRaises(ValueError) as ctx:
+                MaskingEngine(MaskConfig(salt="dup-s", keys=["customer_id"])).process_tables([t_a, t_b])
+            self.assertIn("customers.csv", str(ctx.exception))
+            self.assertNotIn(secret_email, str(ctx.exception))
+
+            # Duplicate workbook basename across distinct directories (different sheet names) also rejected
+            wb_a = dir_a / "book.xlsx"
+            wb_b = dir_b / "book.xlsx"
+            write_xlsx_sheets(wb_a, [("SheetA", ["customer_id", "email"], [{"customer_id": "C1", "email": secret_email}])])
+            write_xlsx_sheets(wb_b, [("SheetB", ["customer_id", "tier"], [{"customer_id": "C2", "tier": "Pro"}])])
+            t_wba = load_tables(wb_a)[0]
+            t_wbb = load_tables(wb_b)[0]
+            with self.assertRaises(ValueError) as ctx_wb:
+                MaskingEngine(MaskConfig(salt="dup-wb", keys=["customer_id"])).process_tables([t_wba, t_wbb])
+            self.assertIn("book.xlsx", str(ctx_wb.exception))
+            self.assertNotIn(secret_email, str(ctx_wb.exception))
+
+    def test_030b_duplicate_source_and_masked_names_never_pass(self):
+        # Case A: duplicate source & masked names where dir_a email is UNMASKED -> must FAIL (no plan overwrite!)
+        s_dup1 = TableData("customers.csv", Path("dir_a/customers.csv"), "csv", ["customer_id", "email"], [{"customer_id": "CUST-1", "email": "leak.dup@corp.example"}])
+        s_dup2 = TableData("customers.csv", Path("dir_b/customers.csv"), "csv", ["customer_id", "tier"], [{"customer_id": "CUST-2", "tier": "Gold"}])
+        m_dup1_leak = TableData("customers.csv", Path("msk_a/customers.csv"), "csv", ["customer_id", "email"], [{"customer_id": "CUST-AA11BB", "email": "leak.dup@corp.example"}])
+        m_dup2_ok = TableData("customers.csv", Path("msk_b/customers.csv"), "csv", ["customer_id", "tier"], [{"customer_id": "CUST-CC22DD", "tier": "Gold"}])
+
+        res_leak = verify_no_leaks([s_dup1, s_dup2], [m_dup1_leak, m_dup2_ok], config=MaskConfig(keys=["customer_id"]))
+        self.assertEqual(res_leak.status, "fail")
+        self.assertFalse(res_leak.passed)
+        self.assertGreaterEqual(len(res_leak.leaks_found), 1)
+        self.assertTrue(any("Duplicate source" in w for w in res_leak.warnings))
+
+        # Case B: duplicate names even when ALL values are masked -> INCONCLUSIVE (never PASS!)
+        m_dup1_clean = TableData("customers.csv", Path("msk_a/customers.csv"), "csv", ["customer_id", "email"], [{"customer_id": "CUST-AA11BB", "email": "user_1111aaaa@example.invalid"}])
+        res_ambig = verify_no_leaks([s_dup1, s_dup2], [m_dup1_clean, m_dup2_ok], config=MaskConfig(keys=["customer_id"]))
+        self.assertEqual(res_ambig.status, "inconclusive")
+        self.assertFalse(res_ambig.passed)
+        self.assertTrue(any("Duplicate source" in w for w in res_ambig.warnings))
+        self.assertTrue(any("Duplicate masked" in w for w in res_ambig.warnings))
+
+    def test_030b_one_to_many_and_many_to_one_mapping_refused(self):
+        s1 = TableData("customers.csv", Path("dir_a/customers.csv"), "csv", ["customer_id", "email"], [{"customer_id": "CUST-1", "email": "alice@demo.example"}])
+        s2 = TableData("customers.csv", Path("dir_b/customers.csv"), "csv", ["customer_id", "tier"], [{"customer_id": "CUST-2", "tier": "Gold"}])
+        m1 = TableData("customers.csv", Path("msk_a/customers.csv"), "csv", ["customer_id", "email"], [{"customer_id": "CUST-AA11BB", "email": "user_1111aaaa@example.invalid"}])
+        m2 = TableData("customers.csv", Path("msk_b/customers.csv"), "csv", ["customer_id", "email"], [{"customer_id": "CUST-CC22DD", "email": "user_2222bbbb@example.invalid"}])
+
+        # One-to-many: 1 source vs 2 duplicate masked tables -> INCONCLUSIVE (never PASS)
+        res_1m = verify_no_leaks([s1], [m1, m2], config=MaskConfig(keys=["customer_id"]))
+        self.assertEqual(res_1m.status, "inconclusive")
+        self.assertFalse(res_1m.passed)
+        self.assertTrue(any("Duplicate masked" in w for w in res_1m.warnings))
+
+        # Many-to-one: 2 duplicate source tables vs 1 masked table -> INCONCLUSIVE (never PASS)
+        res_m1 = verify_no_leaks([s1, s2], [m1], config=MaskConfig(keys=["customer_id"]))
+        self.assertEqual(res_m1.status, "inconclusive")
+        self.assertFalse(res_m1.passed)
+        self.assertTrue(any("Duplicate source" in w for w in res_m1.warnings))
+
+    def test_030b_extra_masked_table_and_worksheet_detected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_p = Path(tmp)
+            src_dir = tmp_p / "src"
+            msk_dir = tmp_p / "msk"
+            src_dir.mkdir()
+            msk_dir.mkdir()
+
+            (src_dir / "customers.csv").write_text("customer_id,email\nCUST-1,alice@demo.example\n", encoding="utf-8")
+            (msk_dir / "customers.csv").write_text("customer_id,email\nCUST-AA11BB,user_1111aaaa@example.invalid\n", encoding="utf-8")
+            (msk_dir / "extra_dump.csv").write_text("customer_id,email\nCUST-999,vip.raw@secret.example\n", encoding="utf-8")
+
+            err_csv = io.StringIO()
+            with redirect_stderr(err_csv):
+                rc_csv = cli.main(["verify", "--source", str(src_dir), "--masked", str(msk_dir), "--keys", "customer_id"])
+            self.assertEqual(rc_csv, 1)
+            self.assertIn("FAIL:", err_csv.getvalue())
+            self.assertIn("Structural failure:", err_csv.getvalue())
+            self.assertIn("extra_dump.csv", err_csv.getvalue())
+            self.assertNotIn("vip.raw@secret.example", err_csv.getvalue())
+
+            # Extra workbook worksheet
+            wb_src = tmp_p / "book_src.xlsx"
+            wb_msk = tmp_p / "book_msk.xlsx"
+            write_xlsx_sheets(wb_src, [("Customers", ["customer_id", "email"], [{"customer_id": "CUST-1", "email": "alice@demo.example"}])])
+            write_xlsx_sheets(
+                wb_msk,
+                [
+                    ("Customers", ["customer_id", "email"], [{"customer_id": "CUST-AA11BB", "email": "user_1111aaaa@example.invalid"}]),
+                    ("RawBackup", ["customer_id", "email"], [{"customer_id": "CUST-999", "email": "vip.raw@secret.example"}]),
+                ],
+            )
+            err_wb = io.StringIO()
+            with redirect_stderr(err_wb):
+                rc_wb = cli.main(["verify", "--source", str(wb_src), "--masked", str(wb_msk), "--keys", "customer_id"])
+            self.assertEqual(rc_wb, 1)
+            self.assertIn("FAIL:", err_wb.getvalue())
+            self.assertIn("RawBackup", err_wb.getvalue())
+
+    def test_030b_missing_masked_table_and_worksheet_fail(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_p = Path(tmp)
+            src_dir = tmp_p / "src"
+            msk_dir = tmp_p / "msk"
+            src_dir.mkdir()
+            msk_dir.mkdir()
+
+            (src_dir / "customers.csv").write_text("customer_id,email\nCUST-1,alice@demo.example\n", encoding="utf-8")
+            (src_dir / "orders.csv").write_text("order_id,customer_id\nORD-1,CUST-1\n", encoding="utf-8")
+            (msk_dir / "customers.csv").write_text("customer_id,email\nCUST-AA11BB,user_1111aaaa@example.invalid\n", encoding="utf-8")
+
+            err_csv = io.StringIO()
+            with redirect_stderr(err_csv):
+                rc_csv = cli.main(["verify", "--source", str(src_dir), "--masked", str(msk_dir), "--keys", "customer_id"])
+            self.assertEqual(rc_csv, 1)
+            self.assertIn("FAIL:", err_csv.getvalue())
+            self.assertIn("Structural failure:", err_csv.getvalue())
+            self.assertIn("orders.csv", err_csv.getvalue())
+
+            # Missing worksheet in single workbook
+            wb_src = tmp_p / "wb_src.xlsx"
+            wb_msk = tmp_p / "wb_msk.xlsx"
+            write_xlsx_sheets(
+                wb_src,
+                [
+                    ("Customers", ["customer_id", "email"], [{"customer_id": "CUST-1", "email": "alice@demo.example"}]),
+                    ("Orders", ["order_id", "customer_id"], [{"order_id": "ORD-1", "customer_id": "CUST-1"}]),
+                ],
+            )
+            write_xlsx_sheets(
+                wb_msk,
+                [("Customers", ["customer_id", "email"], [{"customer_id": "CUST-AA11BB", "email": "user_1111aaaa@example.invalid"}])],
+            )
+            err_wb = io.StringIO()
+            with redirect_stderr(err_wb):
+                rc_wb = cli.main(["verify", "--source", str(wb_src), "--masked", str(wb_msk), "--keys", "customer_id"])
+            self.assertEqual(rc_wb, 1)
+            self.assertIn("FAIL:", err_wb.getvalue())
+            self.assertIn("Orders", err_wb.getvalue())
+
+    def test_030b_single_file_and_single_workbook_rename_preserved(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_p = Path(tmp)
+            # Single flat-file rename
+            s_csv = tmp_p / "original.csv"
+            m_csv = tmp_p / "masked_output.csv"
+            s_csv.write_text("customer_id,email,tier\nCUST-1,alice@demo.example,Gold\n", encoding="utf-8")
+            m_csv.write_text("customer_id,email,tier\nCUST-AA11BB,user_1111aaaa@example.invalid,Gold\n", encoding="utf-8")
+
+            out_csv = io.StringIO()
+            with redirect_stdout(out_csv):
+                rc_csv = cli.main(["verify", "--source", str(s_csv), "--masked", str(m_csv), "--keys", "customer_id"])
+            self.assertEqual(rc_csv, 0)
+            self.assertIn("PASS:", out_csv.getvalue())
+
+            # Single multi-sheet workbook rename
+            wb_orig = tmp_p / "original.xlsx"
+            wb_ren = tmp_p / "original_masked.xlsx"
+            write_xlsx_sheets(
+                wb_orig,
+                [
+                    ("Customers", ["customer_id", "email"], [{"customer_id": "CUST-1", "email": "alice@demo.example"}]),
+                    ("Orders", ["order_id", "customer_id"], [{"order_id": "ORD-1", "customer_id": "CUST-1"}]),
+                ],
+            )
+            write_xlsx_sheets(
+                wb_ren,
+                [
+                    ("Customers", ["customer_id", "email"], [{"customer_id": "CUST-AA11BB", "email": "user_1111aaaa@example.invalid"}]),
+                    ("Orders", ["order_id", "customer_id"], [{"order_id": "ORD-1", "customer_id": "CUST-AA11BB"}]),
+                ],
+            )
+            out_wb = io.StringIO()
+            with redirect_stdout(out_wb):
+                rc_wb = cli.main(["verify", "--source", str(wb_orig), "--masked", str(wb_ren), "--keys", "customer_id"])
+            self.assertEqual(rc_wb, 0)
+            self.assertIn("PASS:", out_wb.getvalue())
+
+    def test_030b_multiple_workbooks_with_same_sheet_names(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_p = Path(tmp)
+            src_d = tmp_p / "src"
+            msk_exact = tmp_p / "msk_exact"
+            msk_ren = tmp_p / "msk_ren"
+            for d in (src_d, msk_exact, msk_ren):
+                d.mkdir()
+
+            write_xlsx_sheets(src_d / "wb1.xlsx", [("Sales", ["customer_id", "email"], [{"customer_id": "CUST-1", "email": "a@wb1.example"}])])
+            write_xlsx_sheets(src_d / "wb2.xlsx", [("Sales", ["customer_id", "email"], [{"customer_id": "CUST-2", "email": "b@wb2.example"}])])
+
+            # Exact workbook names match 1-to-1 -> PASS (exit 0)
+            write_xlsx_sheets(msk_exact / "wb1.xlsx", [("Sales", ["customer_id", "email"], [{"customer_id": "CUST-AA11", "email": "u1@example.invalid"}])])
+            write_xlsx_sheets(msk_exact / "wb2.xlsx", [("Sales", ["customer_id", "email"], [{"customer_id": "CUST-BB22", "email": "u2@example.invalid"}])])
+            out_ex = io.StringIO()
+            with redirect_stdout(out_ex):
+                rc_ex = cli.main(["verify", "--source", str(src_d), "--masked", str(msk_exact), "--keys", "customer_id"])
+            self.assertEqual(rc_ex, 0)
+            self.assertIn("PASS:", out_ex.getvalue())
+
+            # Ambiguous multi-workbook rename -> INCONCLUSIVE (exit 2, never PASS)
+            write_xlsx_sheets(msk_ren / "wb1_masked.xlsx", [("Sales", ["customer_id", "email"], [{"customer_id": "CUST-AA11", "email": "u1@example.invalid"}])])
+            write_xlsx_sheets(msk_ren / "wb2_masked.xlsx", [("Sales", ["customer_id", "email"], [{"customer_id": "CUST-BB22", "email": "u2@example.invalid"}])])
+            err_ren = io.StringIO()
+            with redirect_stderr(err_ren):
+                rc_ren = cli.main(["verify", "--source", str(src_d), "--masked", str(msk_ren), "--keys", "customer_id"])
+            self.assertEqual(rc_ren, 2)
+            self.assertIn("INCONCLUSIVE:", err_ren.getvalue())
+            self.assertIn("Ambiguous multi-workbook rename", err_ren.getvalue())
+
+    def test_030b_row_count_mismatch_empty_truncated_and_extra_rows(self):
+        src_pii = TableData(
+            "customers.csv", Path("customers.csv"), "csv",
+            ["customer_id", "email"],
+            [
+                {"customer_id": "CUST-1", "email": "a@demo.example"},
+                {"customer_id": "CUST-2", "email": "b@demo.example"},
+            ],
+        )
+        src_non_pii = TableData(
+            "catalog.csv", Path("catalog.csv"), "csv",
+            ["sku", "qty"],
+            [{"sku": "SKU-1", "qty": "10"}, {"sku": "SKU-2", "qty": "20"}],
+        )
+        msk_pii_ok = TableData(
+            "customers.csv", Path("customers.csv"), "csv",
+            ["customer_id", "email"],
+            [
+                {"customer_id": "CUST-AA11", "email": "u1@example.invalid"},
+                {"customer_id": "CUST-BB22", "email": "u2@example.invalid"},
+            ],
+        )
+        cfg = MaskConfig(keys=["customer_id"])
+
+        # 1. Zero masked rows (0 vs 2) -> FAIL
+        r_zero = verify_no_leaks([src_pii], [TableData("customers.csv", Path("customers.csv"), "csv", ["customer_id", "email"], [])], config=cfg)
+        self.assertEqual(r_zero.status, "fail")
+        self.assertTrue(any("source has 2 row(s), masked output has 0 row(s)" in s for s in r_zero.structural_issues))
+
+        # 2. N-1 masked rows (1 vs 2) -> FAIL
+        r_short = verify_no_leaks([src_pii], [TableData("customers.csv", Path("customers.csv"), "csv", ["customer_id", "email"], [msk_pii_ok.rows[0]])], config=cfg)
+        self.assertEqual(r_short.status, "fail")
+        self.assertTrue(any("source has 2 row(s), masked output has 1 row(s)" in s for s in r_short.structural_issues))
+
+        # 3. N+1 masked rows (3 vs 2) -> FAIL
+        extra_rows = msk_pii_ok.rows + [{"customer_id": "CUST-CC33", "email": "injected@secret.example"}]
+        r_long = verify_no_leaks([src_pii], [TableData("customers.csv", Path("customers.csv"), "csv", ["customer_id", "email"], extra_rows)], config=cfg)
+        self.assertEqual(r_long.status, "fail")
+        self.assertTrue(any("source has 2 row(s), masked output has 3 row(s)" in s for s in r_long.structural_issues))
+        self.assertNotIn("injected@secret.example", " ".join(r_long.structural_issues))
+
+        # 4. Non-PII table in multi-table run has extra row (3 vs 2) -> FAIL
+        msk_cat_extra = TableData("catalog.csv", Path("catalog.csv"), "csv", ["sku", "qty"], src_non_pii.rows + [{"sku": "SKU-3", "qty": "30"}])
+        r_nonpii = verify_no_leaks([src_pii, src_non_pii], [msk_pii_ok, msk_cat_extra], config=cfg)
+        self.assertEqual(r_nonpii.status, "fail")
+        self.assertTrue(any("catalog.csv" in s and "source has 2 row(s), masked output has 3 row(s)" in s for s in r_nonpii.structural_issues))
+
+    def test_030b_missing_sensitive_and_non_sensitive_columns(self):
+        src = TableData(
+            "customers.csv", Path("customers.csv"), "csv",
+            ["customer_id", "email", "tier"],
+            [{"customer_id": "CUST-1", "email": "alice@demo.example", "tier": "Gold"}],
+        )
+        cfg = MaskConfig(keys=["customer_id"])
+
+        # Remove sensitive column (email) -> FAIL
+        m_no_email = TableData("customers.csv", Path("customers.csv"), "csv", ["customer_id", "tier"], [{"customer_id": "CUST-AA11", "tier": "Gold"}])
+        r1 = verify_no_leaks([src], [m_no_email], config=cfg)
+        self.assertEqual(r1.status, "fail")
+        self.assertTrue(any("Missing column(s)" in s and "'email'" in s for s in r1.structural_issues))
+
+        # Remove non-sensitive column (tier) -> FAIL
+        m_no_tier = TableData("customers.csv", Path("customers.csv"), "csv", ["customer_id", "email"], [{"customer_id": "CUST-AA11", "email": "u1@example.invalid"}])
+        r2 = verify_no_leaks([src], [m_no_tier], config=cfg)
+        self.assertEqual(r2.status, "fail")
+        self.assertTrue(any("Missing column(s)" in s and "'tier'" in s for s in r2.structural_issues))
+
+    def test_030b_unexpected_masked_columns_detected(self):
+        src = TableData(
+            "customers.csv", Path("customers.csv"), "csv",
+            ["customer_id", "email"],
+            [{"customer_id": "CUST-1", "email": "alice@demo.example"}],
+        )
+        msk = TableData(
+            "customers.csv", Path("customers.csv"), "csv",
+            ["customer_id", "email", "injected_col"],
+            [{"customer_id": "CUST-AA11", "email": "u1@example.invalid", "injected_col": "secret_raw_val"}],
+        )
+        res = verify_no_leaks([src], [msk], config=MaskConfig(keys=["customer_id"]))
+        self.assertEqual(res.status, "fail")
+        self.assertTrue(any("Unexpected additional column(s)" in s and "'injected_col'" in s for s in res.structural_issues))
+        self.assertNotIn("secret_raw_val", " ".join(res.structural_issues))
+
+    def test_030b_column_order_mismatch_detected(self):
+        src = TableData(
+            "customers.csv", Path("customers.csv"), "csv",
+            ["customer_id", "email", "tier"],
+            [{"customer_id": "CUST-1", "email": "alice@demo.example", "tier": "Gold"}],
+        )
+        msk_reordered = TableData(
+            "customers.csv", Path("customers.csv"), "csv",
+            ["tier", "email", "customer_id"],
+            [{"tier": "Gold", "email": "u1@example.invalid", "customer_id": "CUST-AA11"}],
+        )
+        res = verify_no_leaks([src], [msk_reordered], config=MaskConfig(keys=["customer_id"]))
+        self.assertEqual(res.status, "fail")
+        self.assertTrue(any("Column order mismatch" in s for s in res.structural_issues))
+
+    def test_030b_duplicate_columns_rejected_by_api(self):
+        # Duplicate columns in source and/or masked TableData -> FAIL
+        s_dup = TableData("d.csv", Path("d.csv"), "csv", ["customer_id", "email", "email"], [{"customer_id": "CUST-1", "email": "alice@demo.example"}])
+        m_dup = TableData("d.csv", Path("d.csv"), "csv", ["customer_id", "email", "email"], [{"customer_id": "CUST-AA11", "email": "u1@example.invalid"}])
+        res = verify_no_leaks([s_dup], [m_dup], config=MaskConfig(keys=["customer_id"]))
+        self.assertEqual(res.status, "fail")
+        self.assertTrue(any("Duplicate column name(s) in source" in s and "'email'" in s for s in res.structural_issues))
+        self.assertTrue(any("Duplicate column name(s) in masked" in s and "'email'" in s for s in res.structural_issues))
+
+    def test_030b_non_pii_table_structural_corruption_detected(self):
+        src_pii = TableData("customers.csv", Path("customers.csv"), "csv", ["customer_id", "email"], [{"customer_id": "CUST-1", "email": "a@demo.example"}])
+        msk_pii = TableData("customers.csv", Path("customers.csv"), "csv", ["customer_id", "email"], [{"customer_id": "CUST-AA11", "email": "u1@example.invalid"}])
+        src_cat = TableData("catalog.csv", Path("catalog.csv"), "csv", ["sku", "qty"], [{"sku": "SKU-1", "qty": "10"}])
+        cfg = MaskConfig(keys=["customer_id"])
+
+        # Empty non-PII table -> FAIL
+        msk_cat_empty = TableData("catalog.csv", Path("catalog.csv"), "csv", ["sku", "qty"], [])
+        r_empty = verify_no_leaks([src_pii, src_cat], [msk_pii, msk_cat_empty], config=cfg)
+        self.assertEqual(r_empty.status, "fail")
+        self.assertTrue(any("catalog.csv" in s and "Row count mismatch" in s for s in r_empty.structural_issues))
+
+        # Remove non-PII column from non-PII table -> FAIL
+        msk_cat_drop = TableData("catalog.csv", Path("catalog.csv"), "csv", ["sku"], [{"sku": "SKU-1"}])
+        r_drop = verify_no_leaks([src_pii, src_cat], [msk_pii, msk_cat_drop], config=cfg)
+        self.assertEqual(r_drop.status, "fail")
+        self.assertTrue(any("catalog.csv" in s and "'qty'" in s for s in r_drop.structural_issues))
+
+    def test_030b_zero_row_source_and_masked_tables_are_not_misreported(self):
+        src_empty = TableData("empty.csv", Path("empty.csv"), "csv", ["customer_id", "email"], [])
+        msk_empty = TableData("empty.csv", Path("empty.csv"), "csv", ["customer_id", "email"], [])
+        res = verify_no_leaks([src_empty], [msk_empty], config=MaskConfig(keys=["customer_id"]))
+        # Structurally consistent (0 structural issues), yet 0 inspected values -> INCONCLUSIVE (never PASS!)
+        self.assertEqual(res.structural_issues, [])
+        self.assertEqual(res.leaks_found, [])
+        self.assertEqual(res.status, "inconclusive")
+        self.assertFalse(res.passed)
+        self.assertTrue(any("Zero non-empty raw sensitive values" in w for w in res.warnings))
+
+
+
+    # ------------------------------------------------------------------
+    # v0.3.0-B.2.1 Pseudonym-Aware, Preserve-Domain & Keep-Column Verification Tests
+    # ------------------------------------------------------------------
+    def test_030b21_inrun_pseudonym_suppression_cas5_passes_and_catches_genuine_leaks(self):
+        # Case A & B & C: company='Tech' + company='Acme Corp' with salt='cas-5' -> 'Harborline Tech'
+        src = TableData(
+            "cas.csv", Path("cas.csv"), "csv",
+            ["customer_id", "company", "agent_notes"],
+            [
+                {"customer_id": "CUST-1", "company": "Tech", "agent_notes": "Partner Acme Corp met Tech."},
+                {"customer_id": "CUST-2", "company": "Acme Corp", "agent_notes": "Harborline contact for Acme Corp."},
+            ],
+        )
+        cfg = MaskConfig(salt="cas-5", keys=["customer_id"])
+        res = MaskingEngine(cfg).process_tables([src])
+        m_tech = res.masked_tables[0].rows[0]["company"]
+        m_acme = res.masked_tables[0].rows[1]["company"]
+        self.assertEqual(m_acme, "Harborline Tech")
+        self.assertNotEqual(m_tech, "Tech")
+
+        # Case A: In-run verification PASSES when 'Tech' appears only inside legitimate 'Harborline Tech'
+        self.assertEqual(res.leak_check.status, "pass")
+        self.assertTrue(res.leak_check.passed)
+        self.assertEqual(res.leak_check.leaks_found, [])
+
+        known_p = list(res.vault["reverse_map"].keys())
+
+        # Case B: Genuine raw leak 'Tech approved the invoice.' -> FAIL even with known_pseudonyms
+        m_case_b = TableData(
+            "cas.csv", Path("cas.csv"), "csv",
+            list(src.columns),
+            [
+                dict(res.masked_tables[0].rows[0], agent_notes="Tech approved the invoice."),
+                dict(res.masked_tables[0].rows[1]),
+            ],
+        )
+        lc_b = verify_no_leaks([src], [m_case_b], config=cfg, known_pseudonyms=known_p)
+        self.assertEqual(lc_b.status, "fail")
+        self.assertGreaterEqual(len(lc_b.leaks_found), 1)
+        self.assertNotIn("Tech", json.dumps(lc_b.leaks_found))
+
+        # Case C: Legitimate pseudonym AND genuine leak in the SAME cell -> FAIL
+        m_case_c = TableData(
+            "cas.csv", Path("cas.csv"), "csv",
+            list(src.columns),
+            [
+                dict(res.masked_tables[0].rows[0], agent_notes="Harborline Tech was contacted. Tech approved the invoice."),
+                dict(res.masked_tables[0].rows[1]),
+            ],
+        )
+        lc_c = verify_no_leaks([src], [m_case_c], config=cfg, known_pseudonyms=known_p)
+        self.assertEqual(lc_c.status, "fail")
+        self.assertEqual(lc_c.leaks_found[0]["column"], "agent_notes")
+
+    def test_030b21_multiple_pseudonyms_partial_overlap_and_overlapping_raw_entities(self):
+        # Cases D, E, F: Multiple pseudonyms, partial overlap, and overlapping raw candidates
+        # ('Northstar Group' + 'Group Holdings Ltd' with pseudonym 'Northstar Group Holdings')
+        src = TableData(
+            "overlap.csv", Path("overlap.csv"), "csv",
+            ["customer_id", "company", "full_name", "agent_notes"],
+            [
+                {"customer_id": "CUST-1", "company": "Tech", "full_name": "Maya", "agent_notes": "Note 1"},
+                {"customer_id": "CUST-2", "company": "Northstar Group", "full_name": "Alice Mercer", "agent_notes": "Note 2"},
+                {"customer_id": "CUST-3", "company": "Group Holdings Ltd", "full_name": "Bob Novak", "agent_notes": "Note 3"},
+            ],
+        )
+        cfg = MaskConfig(keys=["customer_id"])
+        known_p = [
+            "CUST-AA1111", "CUST-BB2222", "CUST-CC3333",
+            "Harborline Tech", "Silverpine Tech", "Northstar Group Holdings",
+            "Maya Mehta", "Owen Keller", "Nora Silva",
+        ]
+
+        # Case D1: Multiple valid generated pseudonyms containing raw tokens -> PASS
+        msk_d_clean = TableData(
+            "overlap.csv", Path("overlap.csv"), "csv",
+            list(src.columns),
+            [
+                {"customer_id": "CUST-AA1111", "company": "Harborline Tech", "full_name": "Maya Mehta", "agent_notes": "Harborline Tech and Silverpine Tech met Maya Mehta."},
+                {"customer_id": "CUST-BB2222", "company": "Northstar Group Holdings", "full_name": "Owen Keller", "agent_notes": "Reviewed Northstar Group Holdings account."},
+                {"customer_id": "CUST-CC3333", "company": "Silverpine Tech", "full_name": "Nora Silva", "agent_notes": "All clear."},
+            ],
+        )
+        lc_d1 = verify_no_leaks([src], [msk_d_clean], config=cfg, known_pseudonyms=known_p)
+        self.assertEqual(lc_d1.status, "pass")
+
+        # Case D2: Multiple pseudonyms PLUS genuine standalone leak 'Maya' -> FAIL
+        msk_d_leak = TableData(
+            "overlap.csv", Path("overlap.csv"), "csv",
+            list(src.columns),
+            [
+                dict(msk_d_clean.rows[0], agent_notes="Harborline Tech and Silverpine Tech met Maya."),
+                dict(msk_d_clean.rows[1]),
+                dict(msk_d_clean.rows[2]),
+            ],
+        )
+        lc_d2 = verify_no_leaks([src], [msk_d_leak], config=cfg, known_pseudonyms=known_p)
+        self.assertEqual(lc_d2.status, "fail")
+
+        # Case E: Partial overlap - raw entity starts inside pseudonym and extends past it -> FAIL
+        src_partial = TableData(
+            "part.csv", Path("part.csv"), "csv",
+            ["customer_id", "company", "agent_notes"],
+            [
+                {"customer_id": "CUST-1", "company": "Tech Corp", "agent_notes": "Ref"},
+                {"customer_id": "CUST-2", "company": "Beta Inc", "agent_notes": "Ref"},
+            ],
+        )
+        msk_partial = TableData(
+            "part.csv", Path("part.csv"), "csv",
+            ["customer_id", "company", "agent_notes"],
+            [
+                {"customer_id": "CUST-AA1111", "company": "Harborline Tech", "agent_notes": "Harborline Tech Corp billed."},
+                {"customer_id": "CUST-BB2222", "company": "Silverpine Labs", "agent_notes": "Clean."},
+            ],
+        )
+        lc_e = verify_no_leaks(
+            [src_partial], [msk_partial],
+            config=MaskConfig(keys=["customer_id"]),
+            known_pseudonyms=["CUST-AA1111", "CUST-BB2222", "Harborline Tech", "Silverpine Labs"],
+        )
+        self.assertEqual(lc_e.status, "fail")
+
+        # Case F: Overlapping raw entities ('Northstar Group' + 'Group Holdings Ltd') vs
+        # known pseudonym 'Northstar Group Holdings' in cell 'Northstar Group Holdings Ltd' -> FAIL!
+        msk_f = TableData(
+            "overlap.csv", Path("overlap.csv"), "csv",
+            list(src.columns),
+            [
+                dict(msk_d_clean.rows[0]),
+                dict(msk_d_clean.rows[1], agent_notes="Northstar Group Holdings Ltd"),
+                dict(msk_d_clean.rows[2]),
+            ],
+        )
+        lc_f = verify_no_leaks([src], [msk_f], config=cfg, known_pseudonyms=known_p)
+        self.assertEqual(lc_f.status, "fail")
+        self.assertEqual(lc_f.leaks_found[0]["row"], "2")
+        self.assertEqual(lc_f.leaks_found[0]["column"], "agent_notes")
+
+    def test_030b21_pseudonym_case_sensitivity_and_phase_a1_single_token_policy(self):
+        # Case G: Exact case-sensitive pseudonym matching + Phase A.1 single-token policy
+        src = TableData(
+            "caseg.csv", Path("caseg.csv"), "csv",
+            ["customer_id", "company", "agent_notes"],
+            [
+                {"customer_id": "CUST-1", "company": "Tech", "agent_notes": "Ref"},
+                {"customer_id": "CUST-2", "company": "Line Tech", "agent_notes": "Ref"},
+            ],
+        )
+        cfg = MaskConfig(keys=["customer_id"])
+        known_p = ["CUST-AA1111", "CUST-BB2222", "Harborline Tech", "Harborline Line Tech"]
+
+        # 1. Exact 'Harborline Tech' + lowercase prose 'tech' -> PASS
+        msk_ok = TableData(
+            "caseg.csv", Path("caseg.csv"), "csv",
+            list(src.columns),
+            [
+                {"customer_id": "CUST-AA1111", "company": "Harborline Tech", "agent_notes": "Harborline Tech reviewed tech specs."},
+                {"customer_id": "CUST-BB2222", "company": "Harborline Line Tech", "agent_notes": "Harborline Line Tech approved."},
+            ],
+        )
+        self.assertEqual(verify_no_leaks([src], [msk_ok], config=cfg, known_pseudonyms=known_p).status, "pass")
+
+        # 2. Wrong-case pseudonym 'Harborline line tech' does NOT suppress multi-word raw 'Line Tech' -> FAIL
+        msk_wrong_case_pseudo = TableData(
+            "caseg.csv", Path("caseg.csv"), "csv",
+            list(src.columns),
+            [
+                dict(msk_ok.rows[0]),
+                dict(msk_ok.rows[1], agent_notes="Harborline line tech approved."),
+            ],
+        )
+        self.assertEqual(
+            verify_no_leaks([src], [msk_wrong_case_pseudo], config=cfg, known_pseudonyms=known_p).status,
+            "fail",
+        )
+
+        # 3. Exact 'Tech' outside 'Harborline Tech' -> FAIL
+        msk_exact_leak = TableData(
+            "caseg.csv", Path("caseg.csv"), "csv",
+            list(src.columns),
+            [
+                dict(msk_ok.rows[0], agent_notes="Harborline Tech met Tech today."),
+                dict(msk_ok.rows[1]),
+            ],
+        )
+        self.assertEqual(
+            verify_no_leaks([src], [msk_exact_leak], config=cfg, known_pseudonyms=known_p).status,
+            "fail",
+        )
+
+        # 4. 'Harborline tech' is not treated as pseudonym 'Harborline Tech', while lowercase 'tech' stays ordinary prose -> PASS
+        msk_lower_prose = TableData(
+            "caseg.csv", Path("caseg.csv"), "csv",
+            list(src.columns),
+            [
+                dict(msk_ok.rows[0], agent_notes="Harborline tech reviewed specs."),
+                dict(msk_ok.rows[1]),
+            ],
+        )
+        self.assertEqual(
+            verify_no_leaks([src], [msk_lower_prose], config=cfg, known_pseudonyms=known_p).status,
+            "pass",
+        )
+
+    def test_030b21_cli_verify_with_matching_missing_malformed_and_inconsistent_vault(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_p = Path(tmp)
+            src_csv = tmp_p / "cas.csv"
+            out_dir = tmp_p / "masked"
+            vault_p = tmp_p / "vault.json"
+            src_csv.write_text(
+                "customer_id,company,agent_notes\n"
+                "CUST-1,Tech,Partner Acme Corp met Tech.\n"
+                "CUST-2,Acme Corp,Harborline contact for Acme Corp.\n",
+                encoding="utf-8",
+            )
+
+            # Mask with salt='cas-5' -> in-run verification PASSES (exit 0) and writes matching vault
+            out_m = io.StringIO()
+            with redirect_stdout(out_m):
+                rc_m = cli.main(
+                    [
+                        "mask", str(src_csv),
+                        "--keys", "customer_id",
+                        "--salt", "cas-5",
+                        "--out", str(out_dir),
+                        "--vault", str(vault_p),
+                    ]
+                )
+            self.assertEqual(rc_m, 0)
+            self.assertIn("PASS", out_m.getvalue())
+            masked_csv = out_dir / "cas.csv"
+
+            # 1. Standalone CLI verify WITH matching vault -> PASS (exit 0)
+            out_v1, err_v1 = io.StringIO(), io.StringIO()
+            with redirect_stdout(out_v1), redirect_stderr(err_v1):
+                rc_v1 = cli.main(
+                    ["verify", "--source", str(src_csv), "--masked", str(masked_csv), "--keys", "customer_id", "--vault", str(vault_p)]
+                )
+            self.assertEqual(rc_v1, 0)
+            self.assertIn("PASS:", out_v1.getvalue())
+
+            # 2. Standalone CLI verify WITHOUT vault -> does NOT globally suppress raw values (still FAIL, exit 1)
+            out_v2, err_v2 = io.StringIO(), io.StringIO()
+            with redirect_stdout(out_v2), redirect_stderr(err_v2):
+                rc_v2 = cli.main(
+                    ["verify", "--source", str(src_csv), "--masked", str(masked_csv), "--keys", "customer_id"]
+                )
+            self.assertEqual(rc_v2, 1)
+            self.assertIn("FAIL:", err_v2.getvalue())
+
+            # 3. Malformed vaults (broken JSON, missing fields, wrong types, nonexistent file) -> never PASS!
+            #    Use a clean non-colliding dataset so any vault error produces INCONCLUSIVE (exit 2) cleanly.
+            clean_src = tmp_p / "clean.csv"
+            clean_out = tmp_p / "clean_masked"
+            clean_vault = tmp_p / "clean_vault.json"
+            secret_name = "CONFIDENTIAL_VAULT_NAME_7711"
+            clean_src.write_text(
+                f"customer_id,full_name,email\nCUST-10,{secret_name},clean10@demo.example\n",
+                encoding="utf-8",
+            )
+            with redirect_stdout(io.StringIO()):
+                self.assertEqual(
+                    cli.main(["mask", str(clean_src), "--keys", "customer_id", "--salt", "clean-s1", "--out", str(clean_out), "--vault", str(clean_vault)]),
+                    0,
+                )
+            clean_msk = clean_out / "clean.csv"
+
+            malformed_vaults = [
+                ("missing_file", tmp_p / "does_not_exist.json", None),
+                ("invalid_json", tmp_p / "bad.json", "{not valid json"),
+                ("not_object", tmp_p / "list.json", '["not", "a", "dict"]'),
+                ("missing_fields", tmp_p / "missing.json", json.dumps({"version": "1.0", "reverse_map": {}})),
+                ("bad_version", tmp_p / "badver.json", json.dumps({"version": "9.9", "salt_fingerprint": "abc", "keys": ["customer_id"], "reverse_map": {}})),
+                ("bad_rm_type", tmp_p / "badrm.json", json.dumps({"version": "1.0", "salt_fingerprint": "abc", "keys": ["customer_id"], "reverse_map": ["x"]})),
+                ("identity_map", tmp_p / "ident.json", json.dumps({"version": "1.0", "salt_fingerprint": "abc", "keys": ["customer_id"], "reverse_map": {secret_name: secret_name}})),
+            ]
+            for lbl, vp, body in malformed_vaults:
+                if body is not None:
+                    vp.write_text(body, encoding="utf-8")
+                o_b, e_b = io.StringIO(), io.StringIO()
+                with redirect_stdout(o_b), redirect_stderr(e_b):
+                    rc_bad = cli.main(
+                        ["verify", "--source", str(clean_src), "--masked", str(clean_msk), "--keys", "customer_id", "--vault", str(vp)]
+                    )
+                self.assertEqual(rc_bad, 2, msg=f"malformed vault case {lbl}")
+                self.assertIn("INCONCLUSIVE:", e_b.getvalue())
+                self.assertNotIn("PASS", o_b.getvalue())
+                self.assertNotIn(secret_name, e_b.getvalue())
+
+            # 4. Inconsistent vaults:
+            #    (a) Wrong salt vault (generated on same source with a different salt) -> INCONCLUSIVE (exit 2)
+            wrong_salt_out = tmp_p / "wrong_salt_out"
+            wrong_salt_vault = tmp_p / "wrong_salt_vault.json"
+            with redirect_stdout(io.StringIO()):
+                cli.main(["mask", str(clean_src), "--keys", "customer_id", "--salt", "DIFFERENT-SALT-99", "--out", str(wrong_salt_out), "--vault", str(wrong_salt_vault)])
+            o_ws, e_ws = io.StringIO(), io.StringIO()
+            with redirect_stdout(o_ws), redirect_stderr(e_ws):
+                rc_ws = cli.main(
+                    ["verify", "--source", str(clean_src), "--masked", str(clean_msk), "--keys", "customer_id", "--vault", str(wrong_salt_vault)]
+                )
+            self.assertEqual(rc_ws, 2)
+            self.assertIn("INCONCLUSIVE:", e_ws.getvalue())
+            self.assertIn("inconsistent with masked output", e_ws.getvalue())
+            self.assertNotIn(secret_name, e_ws.getvalue())
+
+            #    (b) Wrong dataset vault (vault from cas.csv used on clean.csv) -> INCONCLUSIVE (exit 2)
+            o_wd, e_wd = io.StringIO(), io.StringIO()
+            with redirect_stdout(o_wd), redirect_stderr(e_wd):
+                rc_wd = cli.main(
+                    ["verify", "--source", str(clean_src), "--masked", str(clean_msk), "--keys", "customer_id", "--vault", str(vault_p)]
+                )
+            self.assertEqual(rc_wd, 2)
+            self.assertIn("INCONCLUSIVE:", e_wd.getvalue())
+            self.assertNotIn(secret_name, e_wd.getvalue())
+
+            #    (c) Mismatched keys in vault -> INCONCLUSIVE (exit 2)
+            bad_keys_v = json.loads(clean_vault.read_text(encoding="utf-8"))
+            bad_keys_v["keys"] = ["other_key"]
+            bad_keys_vp = tmp_p / "bad_keys_vault.json"
+            bad_keys_vp.write_text(json.dumps(bad_keys_v), encoding="utf-8")
+            o_wk, e_wk = io.StringIO(), io.StringIO()
+            with redirect_stdout(o_wk), redirect_stderr(e_wk):
+                rc_wk = cli.main(
+                    ["verify", "--source", str(clean_src), "--masked", str(clean_msk), "--keys", "customer_id", "--vault", str(bad_keys_vp)]
+                )
+            self.assertEqual(rc_wk, 2)
+            self.assertIn("INCONCLUSIVE:", e_wk.getvalue())
+            self.assertIn("vault 'keys' do not match", e_wk.getvalue())
+
+            #    (d) Forged vault whitelisting a raw sensitive value as a pseudonym -> INCONCLUSIVE / FAIL (never PASS!)
+            forged_v = json.loads(clean_vault.read_text(encoding="utf-8"))
+            forged_v["reverse_map"][secret_name] = "SomeOtherRawValue"
+            forged_vp = tmp_p / "forged_vault.json"
+            forged_vp.write_text(json.dumps(forged_v), encoding="utf-8")
+            o_fg, e_fg = io.StringIO(), io.StringIO()
+            with redirect_stdout(o_fg), redirect_stderr(e_fg):
+                rc_fg = cli.main(
+                    ["verify", "--source", str(clean_src), "--masked", str(clean_msk), "--keys", "customer_id", "--vault", str(forged_vp)]
+                )
+            self.assertEqual(rc_fg, 2)
+            self.assertIn("INCONCLUSIVE:", e_fg.getvalue())
+            self.assertNotIn(secret_name, e_fg.getvalue())
+
+    def test_030b21_preserve_domain_positive_and_negative_cases(self):
+        src = TableData(
+            "dom.csv", Path("dom.csv"), "csv",
+            ["customer_id", "email", "company", "agent_notes"],
+            [
+                {
+                    "customer_id": "CUST-1",
+                    "email": "alice.mercer@northwind.example",
+                    "company": "northwind",
+                    "agent_notes": "Contact northwind via alice.mercer@northwind.example.",
+                }
+            ],
+        )
+
+        # 1. preserve_domain=True: properly masked output returns PASS (domain 'northwind' suppressed ONLY in email col)
+        cfg_pd = MaskConfig(salt="pd-salt", keys=["customer_id"], preserve_domain=True)
+        res_pd = MaskingEngine(cfg_pd).process_tables([src])
+        m_row = res_pd.masked_tables[0].rows[0]
+        self.assertTrue(m_row["email"].endswith("@northwind.example"))
+        self.assertNotIn("alice.mercer", m_row["email"])
+        self.assertEqual(res_pd.leak_check.status, "pass")
+        self.assertTrue(res_pd.leak_check.passed)
+
+        # Standalone verify_no_leaks with preserve_domain=True and known_pseudonyms also returns PASS
+        lc_pd = verify_no_leaks(
+            [src], res_pd.masked_tables, config=cfg_pd, known_pseudonyms=res_pd.vault["reverse_map"].keys()
+        )
+        self.assertEqual(lc_pd.status, "pass")
+
+        # 2. Complete raw email still detected -> FAIL
+        m_full_email = TableData(
+            "dom.csv", Path("dom.csv"), "csv", list(src.columns),
+            [dict(m_row, email="alice.mercer@northwind.example")],
+        )
+        self.assertEqual(verify_no_leaks([src], [m_full_email], config=cfg_pd).status, "fail")
+
+        # 3. Raw email local-part leakage (with preserved OR replaced domain) -> FAIL
+        for leaked_email in (
+            "alice.mercer@example.invalid",
+            "ALICE.MERCER@northwind.example",
+            "alice.mercer_1@northwind.example",
+        ):
+            m_loc = TableData(
+                "dom.csv", Path("dom.csv"), "csv", list(src.columns),
+                [dict(m_row, email=leaked_email)],
+            )
+            lc_loc = verify_no_leaks([src], [m_loc], config=cfg_pd)
+            self.assertEqual(lc_loc.status, "fail", msg=f"Missed raw local part in {leaked_email!r}")
+            self.assertNotIn("alice.mercer", json.dumps(lc_loc.leaks_found))
+
+        # 4. Raw company 'northwind' appearing OUTSIDE preserved email domain (company col or agent_notes) -> FAIL
+        m_comp_leak = TableData(
+            "dom.csv", Path("dom.csv"), "csv", list(src.columns),
+            [dict(m_row, company="northwind")],
+        )
+        self.assertEqual(verify_no_leaks([src], [m_comp_leak], config=cfg_pd).status, "fail")
+
+        m_notes_leak = TableData(
+            "dom.csv", Path("dom.csv"), "csv", list(src.columns),
+            [dict(m_row, agent_notes="Called northwind support desk.")],
+        )
+        self.assertEqual(verify_no_leaks([src], [m_notes_leak], config=cfg_pd).status, "fail")
+
+        # 5. preserve_domain=False remains strict: '@northwind.example' fails when company='northwind'
+        cfg_strict = MaskConfig(salt="pd-salt", keys=["customer_id"], preserve_domain=False)
+        lc_strict = verify_no_leaks([src], res_pd.masked_tables, config=cfg_strict)
+        self.assertEqual(lc_strict.status, "fail")
+
+        # 6. Raw local part 'user@northwind.example' masked to 'user_<8hex>@northwind.example' must NOT false-fail
+        src_user = TableData(
+            "u.csv", Path("u.csv"), "csv",
+            ["customer_id", "email"],
+            [{"customer_id": "CUST-1", "email": "user@northwind.example"}],
+        )
+        res_user = MaskingEngine(cfg_pd).process_tables([src_user])
+        self.assertEqual(res_user.leak_check.status, "pass")
+
+    def test_030b21_explicit_keep_columns_no_false_fail_and_independent_plans(self):
+        src = TableData(
+            "regions.csv", Path("regions.csv"), "csv",
+            ["customer_id", "company", "region", "agent_notes"],
+            [
+                {"customer_id": "CUST-1", "company": "West", "region": "West", "agent_notes": "Partner West account."},
+                {"customer_id": "CUST-2", "company": "Northstar", "region": "East", "agent_notes": "Clean note."},
+            ],
+        )
+        cfg = MaskConfig(salt="keep-salt", keys=["customer_id"], keep_columns=["region"])
+        res = MaskingEngine(cfg).process_tables([src])
+        rows = res.masked_tables[0].rows
+
+        # 1. company='West' and kept region='West' returns PASS when transformed fields are masked
+        self.assertEqual(rows[0]["region"], "West")
+        self.assertNotEqual(rows[0]["company"], "West")
+        self.assertNotIn("West", rows[0]["agent_notes"])
+        self.assertEqual(res.leak_check.status, "pass")
+        self.assertTrue(res.leak_check.passed)
+
+        # 2. Genuine raw leak in a pseudonymized column ('company') still returns FAIL
+        m_pseudo_leak = TableData(
+            "regions.csv", Path("regions.csv"), "csv", list(src.columns),
+            [dict(rows[0], company="West"), dict(rows[1])],
+        )
+        self.assertEqual(verify_no_leaks([src], [m_pseudo_leak], config=cfg).status, "fail")
+
+        # 3. Genuine raw leak in a scrubbed free-text column ('agent_notes') still returns FAIL
+        m_scrub_leak = TableData(
+            "regions.csv", Path("regions.csv"), "csv", list(src.columns),
+            [dict(rows[0], agent_notes="Partner West account."), dict(rows[1])],
+        )
+        self.assertEqual(verify_no_leaks([src], [m_scrub_leak], config=cfg).status, "fail")
+
+        # 4. Kept column does not suppress matches in other columns (e.g., raw company in 'company' of row 2)
+        m_other_leak = TableData(
+            "regions.csv", Path("regions.csv"), "csv", list(src.columns),
+            [dict(rows[0]), dict(rows[1], company="Northstar")],
+        )
+        self.assertEqual(verify_no_leaks([src], [m_other_leak], config=cfg).status, "fail")
+
+        # 5. Multiple tables with different column plans behave independently:
+        #    t1 keeps 'region'; t2 pseudonymizes 'region' -> t1 passes on 'West', t2 FAILS if 'West' leaks in 'region'!
+        t1_src = TableData("t1.csv", Path("t1.csv"), "csv", ["customer_id", "company", "region"], [{"customer_id": "CUST-1", "company": "West", "region": "West"}])
+        t2_src = TableData("t2.csv", Path("t2.csv"), "csv", ["customer_id", "region"], [{"customer_id": "CUST-1", "region": "West"}])
+        t1_msk = TableData("t1.csv", Path("t1.csv"), "csv", ["customer_id", "company", "region"], [{"customer_id": "CUST-AA1111", "company": "Silverpine Labs", "region": "West"}])
+        t2_msk_clean = TableData("t2.csv", Path("t2.csv"), "csv", ["customer_id", "region"], [{"customer_id": "CUST-AA1111", "region": "MASK_12345678"}])
+        t2_msk_leak = TableData("t2.csv", Path("t2.csv"), "csv", ["customer_id", "region"], [{"customer_id": "CUST-AA1111", "region": "West"}])
+
+        custom_plans = {
+            "t1.csv": {
+                "customer_id": ("pseudonymize", "key"),
+                "company": ("pseudonymize", "company"),
+                "region": ("keep", "explicit_keep"),
+            },
+            "t2.csv": {
+                "customer_id": ("pseudonymize", "key"),
+                "region": ("pseudonymize", "generic"),
+            },
+        }
+        lc_indep_ok = verify_no_leaks([t1_src, t2_src], [t1_msk, t2_msk_clean], plans=custom_plans)
+        self.assertEqual(lc_indep_ok.status, "pass")
+
+        lc_indep_fail = verify_no_leaks([t1_src, t2_src], [t1_msk, t2_msk_leak], plans=custom_plans)
+        self.assertEqual(lc_indep_fail.status, "fail")
+        self.assertEqual(lc_indep_fail.leaks_found[0]["table"], "t2.csv")
+        self.assertEqual(lc_indep_fail.leaks_found[0]["column"], "region")
+
+
+
+    # ------------------------------------------------------------------
+    # v0.3.0 Full-Span Pseudonym Collision False-PASS Fix Tests
+    # ------------------------------------------------------------------
+    def test_030_pseudonym_full_span_collision_case_and_whitespace_retried_and_fail_closed(self):
+        # A. Case-insensitive and flexible-whitespace full-span collisions during masking:
+        #    - salt='self-ng-39' maps 'northstar group' -> 'Northstar Group' on attempt 0
+        #    - salt='ng-14' maps 'Acme Corp' -> 'Northstar Group' on attempt 0
+        #    Both must deterministically retry to a non-colliding pseudonym and never produce a false PASS.
+        src_self = TableData(
+            "self_col.csv", Path("self_col.csv"), "csv",
+            ["customer_id", "company", "agent_notes"],
+            [
+                {
+                    "customer_id": "CUST-1",
+                    "company": "northstar group",
+                    "agent_notes": "Follow up with northstar group today.",
+                }
+            ],
+        )
+        res_self = MaskingEngine(MaskConfig(salt="self-ng-39", keys=["customer_id"])).process_tables([src_self])
+        m_comp_self = res_self.masked_tables[0].rows[0]["company"]
+        self.assertNotEqual(m_comp_self.lower(), "northstar group")
+        self.assertEqual(res_self.leak_check.status, "pass")
+        self.assertIn(m_comp_self, res_self.masked_tables[0].rows[0]["agent_notes"])
+        # Confirm determinism across repeated runs (no random fallback)
+        res_self_repeat = MaskingEngine(MaskConfig(salt="self-ng-39", keys=["customer_id"])).process_tables([src_self])
+        self.assertEqual(res_self.masked_tables[0].rows, res_self_repeat.masked_tables[0].rows)
+
+        # Cross-entity collision with extra internal whitespace ('northstar  group')
+        src_cross = TableData(
+            "cross_col.csv", Path("cross_col.csv"), "csv",
+            ["customer_id", "company", "agent_notes"],
+            [
+                {"customer_id": "CUST-1", "company": "northstar  group", "agent_notes": "Partner Acme Corp met northstar  group."},
+                {"customer_id": "CUST-2", "company": "Acme Corp", "agent_notes": "Contact Acme Corp."},
+            ],
+        )
+        res_cross = MaskingEngine(MaskConfig(salt="ng-14", keys=["customer_id"])).process_tables([src_cross])
+        m_acme = res_cross.masked_tables[0].rows[1]["company"]
+        self.assertNotEqual(m_acme.lower(), "northstar group")
+        self.assertEqual(res_cross.leak_check.status, "pass")
+
+        # Direct pseudonymize() call (without process_tables) also rejects case-variant self-collision
+        direct_eng = MaskingEngine(MaskConfig(salt="self-ng-39", keys=["customer_id"]))
+        direct_masked = direct_eng.pseudonymize("company", "northstar group")
+        self.assertNotEqual(direct_masked.lower(), "northstar group")
+
+        # Fail-closed when no non-colliding deterministic candidate can be generated
+        class AlwaysCollidingEngine(MaskingEngine):
+            def _candidate_collides_with_forbidden(self, candidate: str, raw: str) -> bool:
+                return True
+
+        fail_eng = AlwaysCollidingEngine(MaskConfig(salt="self-ng-39", keys=["customer_id"]))
+        with self.assertRaises(RuntimeError) as ctx_fc:
+            fail_eng.pseudonymize("company", "northstar group")
+        self.assertNotIn("northstar group", str(ctx_fc.exception).lower())
+
+    def test_030_direct_verify_rejects_full_span_colliding_known_pseudonym(self):
+        # B. Direct verify_no_leaks() must NEVER suppress a full-span raw-value match
+        #    merely because a case or whitespace variant is listed in known_pseudonyms.
+        src = TableData(
+            "direct_col.csv", Path("direct_col.csv"), "csv",
+            ["customer_id", "company", "agent_notes"],
+            [
+                {"customer_id": "CUST-1", "company": "northstar group", "agent_notes": "Reviewed northstar group."},
+                {"customer_id": "CUST-2", "company": "Acme Corp", "agent_notes": "Reviewed Acme Corp."},
+            ],
+        )
+        cfg = MaskConfig(keys=["customer_id"])
+
+        # Case-variant full-span collision in structured column and free text -> FAIL
+        msk_case = TableData(
+            "direct_col.csv", Path("direct_col.csv"), "csv",
+            list(src.columns),
+            [
+                {"customer_id": "CUST-AA1111", "company": "Ironwood Systems", "agent_notes": "Reviewed Ironwood Systems."},
+                {"customer_id": "CUST-BB2222", "company": "Northstar Group", "agent_notes": "Reviewed Northstar Group."},
+            ],
+        )
+        lc_case = verify_no_leaks(
+            [src], [msk_case],
+            config=cfg,
+            known_pseudonyms=["CUST-AA1111", "CUST-BB2222", "Ironwood Systems", "Northstar Group"],
+        )
+        self.assertEqual(lc_case.status, "fail")
+        self.assertFalse(lc_case.passed)
+        self.assertGreaterEqual(len(lc_case.leaks_found), 1)
+        self.assertTrue(any("collide full-span" in w for w in lc_case.warnings))
+        self.assertNotIn("northstar", json.dumps(lc_case.leaks_found).lower())
+        self.assertNotIn("northstar", " ".join(lc_case.warnings).lower())
+
+        # Whitespace-variant full-span collision ('Northstar  Group') -> FAIL
+        msk_ws = TableData(
+            "direct_col.csv", Path("direct_col.csv"), "csv",
+            list(src.columns),
+            [
+                {"customer_id": "CUST-AA1111", "company": "Ironwood Systems", "agent_notes": "Reviewed Ironwood Systems."},
+                {"customer_id": "CUST-BB2222", "company": "Northstar  Group", "agent_notes": "Reviewed Northstar  Group."},
+            ],
+        )
+        lc_ws = verify_no_leaks(
+            [src], [msk_ws],
+            config=cfg,
+            known_pseudonyms=["CUST-AA1111", "CUST-BB2222", "Ironwood Systems", "Northstar  Group"],
+        )
+        self.assertEqual(lc_ws.status, "fail")
+        self.assertFalse(lc_ws.passed)
+
+        # Even if masked output is clean, passing a full-span colliding known_pseudonym
+        # must fail closed (INCONCLUSIVE, never silent PASS)
+        msk_clean = TableData(
+            "direct_col.csv", Path("direct_col.csv"), "csv",
+            list(src.columns),
+            [
+                {"customer_id": "CUST-AA1111", "company": "Ironwood Systems", "agent_notes": "Reviewed Ironwood Systems."},
+                {"customer_id": "CUST-BB2222", "company": "Silverpine Labs", "agent_notes": "Reviewed Silverpine Labs."},
+            ],
+        )
+        lc_unused = verify_no_leaks(
+            [src], [msk_clean],
+            config=cfg,
+            known_pseudonyms=["CUST-AA1111", "CUST-BB2222", "Ironwood Systems", "Silverpine Labs", "Northstar Group"],
+        )
+        self.assertEqual(lc_unused.status, "inconclusive")
+        self.assertFalse(lc_unused.passed)
+
+    def test_030_cli_verify_vault_rejects_full_span_pseudonym_collision(self):
+        # C. Standalone CLI `verify --vault` must not produce a false PASS when a vault
+        #    maps a case/whitespace variant ('Northstar Group') of raw 'northstar group'.
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_p = Path(tmp)
+            src_csv = tmp_p / "src.csv"
+            msk_csv = tmp_p / "msk.csv"
+            vault_p = tmp_p / "vault.json"
+
+            # Subcase 1: self-collision vault ('Northstar Group': 'northstar group')
+            src_csv.write_text(
+                "customer_id,company,agent_notes\n"
+                "CUST-1,northstar group,Partner northstar group called.\n",
+                encoding="utf-8",
+            )
+            msk_csv.write_text(
+                "customer_id,company,agent_notes\n"
+                "CUST-AA1111,Northstar Group,Partner Northstar Group called.\n",
+                encoding="utf-8",
+            )
+            vault_p.write_text(
+                json.dumps(
+                    {
+                        "version": "1.0",
+                        "salt_fingerprint": "abcdef123456",
+                        "keys": ["customer_id"],
+                        "reverse_map": {
+                            "CUST-AA1111": "CUST-1",
+                            "Northstar Group": "northstar group",
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            out1, err1 = io.StringIO(), io.StringIO()
+            with redirect_stdout(out1), redirect_stderr(err1):
+                rc1 = cli.main(
+                    ["verify", "--source", str(src_csv), "--masked", str(msk_csv), "--keys", "customer_id", "--vault", str(vault_p)]
+                )
+            self.assertEqual(rc1, 1)
+            self.assertEqual(out1.getvalue(), "")
+            self.assertIn("FAIL:", err1.getvalue())
+            self.assertIn("collide directly with raw source sensitive values", err1.getvalue())
+            self.assertNotIn("northstar", err1.getvalue().lower())
+
+            # Subcase 2: cross-entity vault ('Northstar Group': 'Acme Corp' while 'northstar  group' is in source)
+            src_csv2 = tmp_p / "src2.csv"
+            msk_csv2 = tmp_p / "msk2.csv"
+            vault_p2 = tmp_p / "vault2.json"
+            src_csv2.write_text(
+                "customer_id,company\n"
+                "CUST-1,northstar  group\n"
+                "CUST-2,Acme Corp\n",
+                encoding="utf-8",
+            )
+            msk_csv2.write_text(
+                "customer_id,company\n"
+                "CUST-AA1111,Ironwood Systems\n"
+                "CUST-BB2222,Northstar Group\n",
+                encoding="utf-8",
+            )
+            vault_p2.write_text(
+                json.dumps(
+                    {
+                        "version": "1.0",
+                        "salt_fingerprint": "abcdef123456",
+                        "keys": ["customer_id"],
+                        "reverse_map": {
+                            "CUST-AA1111": "CUST-1",
+                            "CUST-BB2222": "CUST-2",
+                            "Ironwood Systems": "northstar  group",
+                            "Northstar Group": "Acme Corp",
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            out2, err2 = io.StringIO(), io.StringIO()
+            with redirect_stdout(out2), redirect_stderr(err2):
+                rc2 = cli.main(
+                    ["verify", "--source", str(src_csv2), "--masked", str(msk_csv2), "--keys", "customer_id", "--vault", str(vault_p2)]
+                )
+            self.assertEqual(rc2, 1)
+            self.assertIn("FAIL:", err2.getvalue())
+            self.assertNotIn("northstar", err2.getvalue().lower())
+
+    def test_030_partial_overlaps_overlapping_raws_and_single_token_preserved(self):
+        # D, E, F: Legitimate partial overlap ('Tech' inside 'Harborline Tech'),
+        # overlapping raw detection ('Northstar Group' + 'Group Holdings Ltd' in 'Northstar Group Holdings Ltd'),
+        # and single-token case-sensitive policy ('Tech' vs lowercase 'tech', 'Mark' vs 'mark') remain intact.
+        src = TableData(
+            "preserve.csv", Path("preserve.csv"), "csv",
+            ["customer_id", "full_name", "company", "agent_notes"],
+            [
+                {"customer_id": "CUST-1", "full_name": "Mark", "company": "Tech", "agent_notes": "Please mark this for Acme Corp and Tech."},
+                {"customer_id": "CUST-2", "full_name": "Alice Mercer", "company": "Acme Corp", "agent_notes": "Partner Acme Corp reviewed tech specs."},
+                {"customer_id": "CUST-3", "full_name": "Bob Novak", "company": "Northstar Group", "agent_notes": "Clean note."},
+                {"customer_id": "CUST-4", "full_name": "Clara Diaz", "company": "Group Holdings Ltd", "agent_notes": "Clean note."},
+            ],
+        )
+        cfg = MaskConfig(salt="cas-5", keys=["customer_id"])
+        res = MaskingEngine(cfg).process_tables([src])
+        rows = res.masked_tables[0].rows
+
+        # D & F: 'Acme Corp' still maps to 'Harborline Tech' (partial overlap with 'Tech' is legitimate!),
+        # lowercase 'mark' and 'tech' remain untouched, and in-run verification PASSES.
+        self.assertEqual(rows[1]["company"], "Harborline Tech")
+        self.assertIn("Please mark this for Harborline Tech", rows[0]["agent_notes"])
+        self.assertIn("Harborline Tech reviewed tech specs.", rows[1]["agent_notes"])
+        self.assertEqual(res.leak_check.status, "pass")
+
+        # E: Overlapping raw leak extending past a legitimate longer pseudonym is still caught -> FAIL
+        known_p = list(res.vault["reverse_map"].keys()) + ["Northstar Group Holdings"]
+        msk_overlap_leak = TableData(
+            "preserve.csv", Path("preserve.csv"), "csv",
+            list(src.columns),
+            [
+                dict(rows[0]),
+                dict(rows[1]),
+                dict(rows[2], agent_notes="Northstar Group Holdings Ltd"),
+                dict(rows[3]),
+            ],
+        )
+        lc_ov = verify_no_leaks([src], [msk_overlap_leak], config=cfg, known_pseudonyms=known_p)
+        self.assertEqual(lc_ov.status, "fail")
+
+        # Legitimate partial overlap inside 'Northstar Group Holdings' alone still passes
+        msk_overlap_ok = TableData(
+            "preserve.csv", Path("preserve.csv"), "csv",
+            list(src.columns),
+            [
+                dict(rows[0]),
+                dict(rows[1]),
+                dict(rows[2], agent_notes="Northstar Group Holdings"),
+                dict(rows[3]),
+            ],
+        )
+        lc_ok = verify_no_leaks([src], [msk_overlap_ok], config=cfg, known_pseudonyms=known_p)
+        self.assertEqual(lc_ok.status, "pass")
 
 
 if __name__ == "__main__":

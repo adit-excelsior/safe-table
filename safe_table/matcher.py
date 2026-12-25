@@ -364,6 +364,101 @@ class EntityMatcher:
         found = self._scan_tokens(text, stop_after_first=True)
         return found[0] if found else None
 
+    def has_full_span_match(self, text: str) -> bool:
+        """
+        Return True if `text` (after stripping surrounding whitespace) matches an entry
+        across its entire span under this matcher's exact tokenisation, whitespace, and
+        case-sensitivity rules. Partial/embedded overlaps return False.
+        """
+        if not text or not self._root:
+            return False
+        cleaned = text.strip()
+        if not cleaned:
+            return False
+
+        root = self._root
+        if cleaned.isidentifier() or cleaned.isalnum():
+            node = root.get(cleaned.casefold())
+            if node is None or node.exact_map is None:
+                return False
+            hit = node.exact_map.get(cleaned)
+            if hit is None:
+                hit = node.ci_fallback
+            return hit is not None
+
+        raw_toks = TOKEN_RE.findall(cleaned)
+        if not raw_toks:
+            return False
+
+        first_tok = raw_toks[0]
+        node = root.get(" " if first_tok[0].isspace() else first_tok.casefold())
+        for tok in raw_toks[1:]:
+            if node is None or node.children is None:
+                return False
+            key = " " if tok[0].isspace() else tok.casefold()
+            node = node.children.get(key)
+
+        if node is None or node.exact_map is None:
+            return False
+        return self._resolve_node(node, cleaned, raw_toks, 0, len(raw_toks) - 1) is not None
+
+    def find_all_matches(self, text: str) -> List[EntityMatch]:
+        """
+        Return all candidate matches across every starting token position in `text`,
+        including overlapping matches (used by span-aware verification so an earlier
+        suppressed match cannot shadow an overlapping raw leak extending past a pseudonym).
+        """
+        if not text or not self._root:
+            return []
+
+        root = self._root
+
+        # Fast path for single-word strings (at most one token -> no overlaps possible)
+        if text.isidentifier() or text.isalnum():
+            node = root.get(text.casefold())
+            if node is None or node.exact_map is None:
+                return []
+            hit = node.exact_map.get(text)
+            if hit is None:
+                hit = node.ci_fallback
+            if hit is None:
+                return []
+            return [EntityMatch(0, len(text), text, hit[0], hit[1])]
+
+        raw_toks = TOKEN_RE.findall(text)
+        n = len(raw_toks)
+        norm_toks = [" " if t[0].isspace() else t.casefold() for t in raw_toks]
+
+        matches: List[EntityMatch] = []
+        pos = 0
+        for i in range(n):
+            node = root.get(norm_toks[i])
+            if node is not None:
+                j = i
+                span_len = 0
+                while node is not None:
+                    span_len += len(raw_toks[j])
+                    if node.exact_map is not None and not _has_hyphen_identifier_conflict(raw_toks, i, j, n):
+                        matched_slice = raw_toks[i] if i == j else "".join(raw_toks[i : j + 1])
+                        hit = self._resolve_node(node, matched_slice, raw_toks, i, j)
+                        if hit is not None:
+                            matches.append(
+                                EntityMatch(
+                                    start=pos,
+                                    end=pos + span_len,
+                                    matched_text=matched_slice,
+                                    replacement=hit[0],
+                                    category=hit[1],
+                                )
+                            )
+                    j += 1
+                    if j >= n or node.children is None:
+                        break
+                    node = node.children.get(norm_toks[j])
+            pos += len(raw_toks[i])
+
+        return matches
+
     def replace(self, text: str) -> Tuple[str, int]:
         """
         Perform single-pass non-overlapping replacement across `text`.
