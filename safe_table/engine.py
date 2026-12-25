@@ -13,7 +13,7 @@ from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta
 from decimal import Decimal, localcontext
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set, Tuple, Union
+from typing import Any, Dict, Iterable, List, Optional, Set, Tuple, Union
 
 from .detector import (
     CARD_RE,
@@ -30,6 +30,13 @@ from .detector import (
     scan_table,
 )
 from .io_utils import TableData, infer_shared_keys
+from .matcher import (
+    EntityEntry,
+    EntityMatch,
+    EntityMatcher,
+    is_eligible_for_free_text,
+    is_short_entity_case_sensitive,
+)
 from .numeric import (
     DEFAULT_ROUNDING,
     ParsedNumeric,
@@ -134,6 +141,7 @@ class LeakCheckResult:
     checked_columns: Dict[str, List[str]] = field(default_factory=dict)
     checked_free_text_columns: Dict[str, List[str]] = field(default_factory=dict)
     warnings: List[str] = field(default_factory=list)
+    structural_issues: List[str] = field(default_factory=list)
 
 
 @dataclass
@@ -146,6 +154,7 @@ class MaskResult:
     leak_check: LeakCheckResult
     vault: Dict[str, Any]
     salt_fingerprint: str
+    warnings: List[str] = field(default_factory=list)
 
 
 MAX_JITTER_WARNINGS_PER_COL = 5
@@ -204,19 +213,96 @@ def _format_numeric(
     return format_numeric(val, parsed, rounding=DEFAULT_ROUNDING)
 
 
-def build_column_plans(
+def _describe_table_paths(tables: List[TableData], indices: List[int]) -> str:
+    paths = [str(tables[i].path) for i in indices]
+    unique_paths = list(dict.fromkeys(paths))
+    if len(unique_paths) > 1:
+        return f" ({', '.join(unique_paths)})"
+    return f" ({len(indices)} occurrences)"
+
+
+def _find_duplicate_table_identities(
+    tables: List[TableData],
+    role: str = "input",
+) -> Tuple[List[str], Set[int]]:
+    """
+    Detect duplicate TableData.name entries, duplicate worksheet identities within a workbook,
+    or distinct workbook paths sharing the same workbook basename.
+    Returns (privacy_safe_messages, ambiguous_indices).
+    """
+    issues: List[str] = []
+    ambiguous_indices: Set[int] = set()
+
+    by_name: Dict[str, List[int]] = {}
+    for idx, t in enumerate(tables):
+        by_name.setdefault(t.name, []).append(idx)
+
+    for name, idxs in by_name.items():
+        if len(idxs) > 1:
+            ambiguous_indices.update(idxs)
+            detail = _describe_table_paths(tables, idxs)
+            issues.append(
+                f"Duplicate {role} table/sheet identity '{name}'{detail}; "
+                "all input table and worksheet identities must be unique to avoid ambiguous mapping or output overwrites."
+            )
+
+    # Check duplicate worksheet names within the same workbook (even if TableData.name was customized)
+    by_wb_sheet: Dict[Tuple[str, str], List[int]] = {}
+    wb_paths_by_name: Dict[str, Dict[str, List[int]]] = {}
+    for idx, t in enumerate(tables):
+        if t.sheet_name is not None:
+            wb_key = t.workbook_name or t.path.name
+            by_wb_sheet.setdefault((wb_key, t.sheet_name), []).append(idx)
+            path_key = str(t.path.resolve()) if t.path.exists() else str(t.path)
+            wb_paths_by_name.setdefault(wb_key, {}).setdefault(path_key, []).append(idx)
+
+    for (wb_key, s_name), idxs in by_wb_sheet.items():
+        if len(idxs) > 1 and not all(i in ambiguous_indices for i in idxs):
+            ambiguous_indices.update(idxs)
+            issues.append(
+                f"Duplicate {role} worksheet identity '{s_name}' in workbook '{wb_key}' ({len(idxs)} occurrences)."
+            )
+
+    for wb_key, by_path in wb_paths_by_name.items():
+        if len(by_path) > 1:
+            all_idxs = [i for idxs in by_path.values() for i in idxs]
+            ambiguous_indices.update(all_idxs)
+            path_list = ", ".join(sorted(by_path.keys()))
+            issues.append(
+                f"Duplicate {role} workbook basename '{wb_key}' across multiple paths ({path_list}); "
+                "workbook outputs would collide."
+            )
+
+    return issues, ambiguous_indices
+
+
+def _validate_unique_table_identities(tables: List[TableData], role: str = "input") -> None:
+    """Fail fast with ValueError when duplicate table or workbook identities are detected."""
+    issues, _ = _find_duplicate_table_identities(tables, role=role)
+    if issues:
+        raise ValueError("; ".join(issues))
+
+
+def _find_duplicate_columns(columns: List[str]) -> Dict[str, List[int]]:
+    """Return mapping of duplicate column name -> 1-based column positions."""
+    positions: Dict[str, List[int]] = {}
+    for idx, col in enumerate(columns, start=1):
+        positions.setdefault(col, []).append(idx)
+    return {col: pos for col, pos in positions.items() if len(pos) > 1}
+
+
+def _build_column_plans_indexed(
     tables: List[TableData],
     config: MaskConfig,
 ) -> Tuple[
     List[TableScan],
-    Dict[str, Dict[str, Tuple[str, str]]],
-    Dict[str, Dict[str, str]],
+    List[Dict[str, Tuple[str, str]]],
+    List[Dict[str, str]],
     List[str],
 ]:
     """
-    Classify every column across input tables using identical rules for both
-    masking and verification. Also returns warnings when any explicitly
-    configured sensitive/free-text column was skipped (missing or overridden).
+    Internal per-index column planner so duplicate table names can never silently
+    overwrite another table's plan during verification diagnostics.
     """
     keep_set = set(config.keep_columns)
     key_set = set(config.keys)
@@ -228,8 +314,8 @@ def build_column_plans(
         scan_table(t, explicit_keys=config.keys, number_format=config.number_format)
         for t in tables
     ]
-    plans: Dict[str, Dict[str, Tuple[str, str]]] = {}
-    column_actions_summary: Dict[str, Dict[str, str]] = {}
+    indexed_plans: List[Dict[str, Tuple[str, str]]] = []
+    indexed_summaries: List[Dict[str, str]] = []
 
     for table, scan in zip(tables, scans):
         finding_by_col: Dict[str, ColumnFinding] = {f.column: f for f in scan.findings}
@@ -279,8 +365,8 @@ def build_column_plans(
                 t_plan[col] = ("keep", f.category)
                 t_summary[col] = "keep"
 
-        plans[table.name] = t_plan
-        column_actions_summary[table.name] = t_summary
+        indexed_plans.append(t_plan)
+        indexed_summaries.append(t_summary)
 
     warnings: List[str] = []
     all_source_cols = {c for t in tables for c in t.columns}
@@ -295,6 +381,28 @@ def build_column_plans(
                 f"Configured sensitive/free-text column '{col}' was overridden by keep_columns and was skipped."
             )
 
+    return scans, indexed_plans, indexed_summaries, warnings
+
+
+def build_column_plans(
+    tables: List[TableData],
+    config: MaskConfig,
+) -> Tuple[
+    List[TableScan],
+    Dict[str, Dict[str, Tuple[str, str]]],
+    Dict[str, Dict[str, str]],
+    List[str],
+]:
+    """
+    Classify every column across input tables using identical rules for both
+    masking and verification. Fails fast with ValueError if duplicate table or
+    workbook output identities are provided. Also returns warnings when any
+    explicitly configured sensitive/free-text column was skipped.
+    """
+    _validate_unique_table_identities(tables, role="source")
+    scans, indexed_plans, indexed_summaries, warnings = _build_column_plans_indexed(tables, config)
+    plans = {t.name: p for t, p in zip(tables, indexed_plans)}
+    column_actions_summary = {t.name: s for t, s in zip(tables, indexed_summaries)}
     return scans, plans, column_actions_summary, warnings
 
 
@@ -313,10 +421,18 @@ class MaskingEngine:
         self._forward: Dict[Tuple[str, str], str] = {}
         # Reverse map: masked_value -> raw_value (for reversible vault / unmask)
         self._reverse: Dict[str, str] = {}
-        # Raw -> masked lookup for inline free-text replacement (longest-first)
+        # Raw -> masked lookup (kept for backward compatibility) + typed entries for shared single-pass matcher
         self._entity_replacements: Dict[str, str] = {}
+        self._entity_entries: List[EntityEntry] = []
+        self._entity_matcher: Optional[EntityMatcher] = None
+        self._short_key_excluded_count: int = 0
+        self.warnings: List[str] = []
         # Raw sensitive values from input tables that must never be emitted as pseudonyms
+        # (tracked with the same EntityMatcher rules used by verify_no_leaks)
         self._forbidden_raw: Set[str] = set()
+        self._forbidden_raw_entries: List[EntityEntry] = []
+        self._forbidden_raw_keys: Set[Tuple[str, bool]] = set()
+        self._forbidden_raw_matcher: Optional[EntityMatcher] = None
 
     def _digest(self, namespace: str, value: str) -> bytes:
         msg = f"{namespace}::{value}".encode("utf-8")
@@ -337,7 +453,48 @@ class MaskingEngine:
             ctx.prec = 60
             return (Decimal(raw_int) / Decimal((1 << 64) - 1)) * Decimal(2) - Decimal(1)
 
-    def pseudonymize(self, category: str, value: str, key_namespace: Optional[str] = None) -> str:
+    def _register_forbidden_raw(self, raw: str, category: str) -> None:
+        """Register a raw sensitive value so generated pseudonyms never full-span collide with it."""
+        cleaned = raw.strip()
+        if not cleaned:
+            return
+        self._forbidden_raw.add(cleaned)
+        if is_eligible_for_free_text(cleaned):
+            cs = is_short_entity_case_sensitive(cleaned, category)
+            ekey = (cleaned, cs)
+            if ekey not in self._forbidden_raw_keys:
+                self._forbidden_raw_keys.add(ekey)
+                self._forbidden_raw_entries.append(
+                    EntityEntry(raw=cleaned, replacement="", category=category, case_sensitive=cs)
+                )
+                self._forbidden_raw_matcher = None
+
+    def _get_forbidden_raw_matcher(self) -> Optional[EntityMatcher]:
+        if self._forbidden_raw_matcher is None and self._forbidden_raw_entries:
+            self._forbidden_raw_matcher = EntityMatcher.build(self._forbidden_raw_entries)
+        return self._forbidden_raw_matcher
+
+    def _candidate_collides_with_forbidden(self, candidate: str, raw: str) -> bool:
+        """
+        Return True if `candidate` collides full-span with `raw` or any registered raw
+        sensitive value under the exact same EntityMatcher semantics used by verify_no_leaks().
+        Legitimate partial overlaps (e.g., raw 'Tech' inside 'Harborline Tech') return False.
+        """
+        cand_clean = candidate.strip()
+        if cand_clean == raw or cand_clean in self._forbidden_raw:
+            return True
+        forb_matcher = self._get_forbidden_raw_matcher()
+        if forb_matcher is not None and forb_matcher.has_full_span_match(cand_clean):
+            return True
+        return False
+
+    def pseudonymize(
+        self,
+        category: str,
+        value: str,
+        key_namespace: Optional[str] = None,
+        register_for_freetext: bool = True,
+    ) -> str:
         raw = value.strip()
         if not raw:
             return value
@@ -347,6 +504,9 @@ class MaskingEngine:
         cache_key = (ns, raw)
         if cache_key in self._forward:
             return self._forward[cache_key]
+
+        # Ensure `raw` is registered even when pseudonymize() is called directly without process_tables()
+        self._register_forbidden_raw(raw, category)
 
         style = self.config.style
         masked = ""
@@ -421,22 +581,45 @@ class MaskingEngine:
             else:
                 candidate = f"MASK_{hex_short}"
 
-            # Reject candidate if it collides with another masked entity OR with any raw input value
-            if candidate == raw:
-                continue
-            if candidate in self._forbidden_raw:
+            # Reject candidate if it collides with another masked entity OR full-span collides
+            # with any raw input value under the verifier's exact matching semantics
+            if self._candidate_collides_with_forbidden(candidate, raw):
                 continue
             if candidate in self._reverse and self._reverse[candidate] != raw:
                 continue
             masked = candidate
             break
         if not masked:
-            masked = f"{category.upper()}_{self._digest(ns, raw).hex()[:10].upper()}"
+            for fb_attempt in range(64):
+                fb_seed = raw if fb_attempt == 0 else f"{raw}#fallback#{fb_attempt}"
+                fb_candidate = f"{category.upper()}_{self._digest(ns, fb_seed).hex()[:10].upper()}"
+                if self._candidate_collides_with_forbidden(fb_candidate, raw):
+                    continue
+                if fb_candidate in self._reverse and self._reverse[fb_candidate] != raw:
+                    continue
+                masked = fb_candidate
+                break
+        if not masked:
+            raise RuntimeError(
+                f"Failed to generate a non-colliding deterministic pseudonym for category '{category}'."
+            )
 
         self._forward[cache_key] = masked
         self._reverse[masked] = raw
-        if len(raw) >= 4:
-            self._entity_replacements[raw] = masked
+        if register_for_freetext:
+            if is_eligible_for_free_text(raw):
+                self._entity_replacements[raw] = masked
+                self._entity_entries.append(
+                    EntityEntry(
+                        raw=raw,
+                        replacement=masked,
+                        category=category,
+                        case_sensitive=is_short_entity_case_sensitive(raw, category),
+                    )
+                )
+                self._entity_matcher = None
+            elif category == "key":
+                self._short_key_excluded_count += 1
         return masked
 
     def _jitter_cell(
@@ -541,26 +724,40 @@ class MaskingEngine:
                 continue
         return value
 
+    def _get_entity_matcher(self) -> EntityMatcher:
+        """Build and cache the single-pass EntityMatcher once from collected structured entities."""
+        if self._entity_matcher is None:
+            self._entity_matcher = EntityMatcher.build(self._entity_entries)
+            self.warnings = list(self._entity_matcher.warnings)
+            if self._short_key_excluded_count > 0:
+                self.warnings.append(
+                    f"Excluded {self._short_key_excluded_count} single-character declared join key(s) "
+                    "from free-text scrubbing to avoid corrupting ordinary prose (structured key columns remain masked)."
+                )
+        return self._entity_matcher
+
     def scrub_free_text(self, text: str) -> str:
         if not text:
             return text
         out = text
 
-        # 1. Replace any already-known entities (names, keys, emails) first, longest-first
-        if self._entity_replacements:
-            for raw_ent in sorted(self._entity_replacements.keys(), key=len, reverse=True):
-                if raw_ent in out:
-                    out = out.replace(raw_ent, self._entity_replacements[raw_ent])
+        # 1. Single-pass, token-bounded, case/whitespace-aware replacement of structured entities.
+        #    Newly inserted pseudonyms are never reprocessed in this pass.
+        if self._entity_entries:
+            matcher = self._get_entity_matcher()
+            out, _ = matcher.replace(out)
 
         # 2. Regex-replace remaining embedded PII patterns deterministically,
         #    skipping tokens already pseudonymized in Pass 1 (present in self._reverse).
+        #    Pass register_for_freetext=False so Pass 2 never invalidates the cached matcher.
         def _mask_if_raw(cat: str, m: re.Match) -> str:
             tok = m.group(0)
             if tok in self._reverse:
                 return tok
-            return self.pseudonymize(cat, tok)
+            return self.pseudonymize(cat, tok, register_for_freetext=False)
 
-        out = EMAIL_RE.sub(lambda m: _mask_if_raw("email", m), out)
+        if "@" in out:
+            out = EMAIL_RE.sub(lambda m: _mask_if_raw("email", m), out)
         out = SSN_RE.sub(lambda m: _mask_if_raw("ssn", m), out)
         out = IPV4_RE.sub(lambda m: _mask_if_raw("ip_address", m), out)
         out = IBAN_RE.sub(lambda m: _mask_if_raw("credit_card", m), out)
@@ -569,15 +766,17 @@ class MaskingEngine:
             tok = m.group(0)
             if DATE_ISO_RE.match(tok.strip()) or tok in self._reverse:
                 return tok
-            return self.pseudonymize("phone", tok)
+            return self.pseudonymize("phone", tok, register_for_freetext=False)
 
         out = PHONE_RE.sub(_repl_phone, out)
 
         def _repl_card(m: re.Match) -> str:
             tok = m.group(0)
+            if tok in self._reverse:
+                return tok
             digits = re.sub(r"\D", "", tok)
             if luhn_valid(digits):
-                return self.pseudonymize("credit_card", tok)
+                return self.pseudonymize("credit_card", tok, register_for_freetext=False)
             return tok
 
         out = CARD_RE.sub(_repl_card, out)
@@ -586,15 +785,27 @@ class MaskingEngine:
     def process_tables(self, tables: List[TableData]) -> MaskResult:
         scans, plans, column_actions_summary, plan_warnings = build_column_plans(tables, self.config)
 
-        # Pre-collect all raw values slated for pseudonymization so synthetic outputs never collide with raw data
+        # Pre-collect all raw values slated for pseudonymization or regex free-text scrubbing
+        # using the exact same matching semantics as verify_no_leaks(), and build the matcher once.
         for table in tables:
             t_plan = plans[table.name]
             pseudo_cols = [c for c, (act, _) in t_plan.items() if act == "pseudonymize"]
+            scrub_cols = [c for c, (act, _) in t_plan.items() if act == "scrub_text"]
             for row in table.rows:
                 for col in pseudo_cols:
                     rv = row.get(col, "").strip()
                     if rv:
-                        self._forbidden_raw.add(rv)
+                        _, cat = t_plan[col]
+                        self._register_forbidden_raw(rv, cat)
+                for col in scrub_cols:
+                    cell = row.get(col, "")
+                    if not cell:
+                        continue
+                    for pii_type, token in detect_pii_in_text(cell):
+                        tok = token.strip()
+                        if tok:
+                            self._register_forbidden_raw(tok, pii_type)
+        self._get_forbidden_raw_matcher()
 
         # Pass 1: Pseudonymize all structured PII/key columns first so entity map is complete
         # before free-text columns are scrubbed in Pass 2.
@@ -656,7 +867,11 @@ class MaskingEngine:
                 )
             )
 
-        # Pass 2: Scrub free-text columns using complete cross-table entity map + regexes
+        # Build the shared single-pass entity matcher once after Pass 1 completes
+        if self._entity_entries or self._short_key_excluded_count:
+            self._get_entity_matcher()
+
+        # Pass 2: Scrub free-text columns using the cached single-pass matcher + regexes
         for m_table in masked_tables:
             t_plan = plans[m_table.name]
             scrub_cols = [c for c, (act, _) in t_plan.items() if act == "scrub_text"]
@@ -790,6 +1005,7 @@ class MaskingEngine:
             config=self.config,
             auto_infer_keys=False,
             extra_warnings=plan_warnings,
+            known_pseudonyms=self._reverse.keys(),
         )
 
         salt_fp = hashlib.sha256(self.salt_bytes).hexdigest()[:12]
@@ -809,71 +1025,422 @@ class MaskingEngine:
             leak_check=leak_check,
             vault=vault,
             salt_fingerprint=salt_fp,
+            warnings=list(self.warnings),
         )
+
+
+@dataclass
+class _TableMatchResult:
+    matched_pairs: List[Tuple[int, int]]
+    missing_sources: List[str]
+    extra_masked: List[str]
+    ambiguous_issues: List[str]
 
 
 def _match_source_to_masked_tables(
     source_tables: List[TableData],
     masked_tables: List[TableData],
-) -> Tuple[Dict[str, TableData], List[str]]:
+) -> _TableMatchResult:
     """
-    Match each source table/sheet to its corresponding masked table/sheet.
-    Supports exact name matching, renamed single-workbook sheet matching, and
-    renamed single-file matching. Returns (matched_map, missing_names).
-    """
-    masked_by_name = {m.name: m for m in masked_tables}
-    matched: Dict[str, TableData] = {}
-    missing: List[str] = []
+    Establish a deterministic one-to-one correspondence between source and masked
+    tables/worksheets without silent dictionary overwrites.
 
-    src_workbooks = {t.workbook_name for t in source_tables if t.workbook_name}
-    msk_workbooks = {t.workbook_name for t in masked_tables if t.workbook_name}
+    Supports:
+    - Exact unique identity matching (multi-file CSV/TSV/JSON/JSONL, multi-workbook XLSX, mixed).
+    - Single flat-file rename (1 source flat file -> 1 masked flat file).
+    - Single workbook rename (1 source workbook -> 1 masked workbook, unique sheets matched 1-to-1 by sheet_name).
+
+    Refuses duplicate identities, one-to-many / many-to-one ambiguity, and ambiguous
+    multi-workbook renames. Tracks missing expected masked tables/sheets and unexpected
+    extra masked tables/sheets explicitly.
+    """
+    src_dup_issues, src_ambig = _find_duplicate_table_identities(source_tables, role="source")
+    msk_dup_issues, msk_ambig = _find_duplicate_table_identities(masked_tables, role="masked")
+    ambiguous_issues: List[str] = list(src_dup_issues) + list(msk_dup_issues)
+
+    matched_pairs: List[Tuple[int, int]] = []
+    missing_sources: List[str] = []
+    extra_masked: List[str] = []
+    used_masked: Set[int] = set()
+
+    # Check supported single flat-file rename (only when unambiguous)
+    if (
+        not ambiguous_issues
+        and len(source_tables) == 1
+        and len(masked_tables) == 1
+        and source_tables[0].sheet_name is None
+        and masked_tables[0].sheet_name is None
+    ):
+        matched_pairs.append((0, 0))
+        return _TableMatchResult(matched_pairs, missing_sources, extra_masked, ambiguous_issues)
+
+    src_workbooks = {t.workbook_name or t.path.name for t in source_tables if t.sheet_name is not None}
+    msk_workbooks = {t.workbook_name or t.path.name for t in masked_tables if t.sheet_name is not None}
+
+    # Check supported single workbook rename (1 source workbook <-> 1 masked workbook, unique sheets)
     single_wb_rename = (
-        len(src_workbooks) == 1
+        not ambiguous_issues
+        and len(source_tables) >= 1
+        and len(masked_tables) >= 1
+        and len(src_workbooks) == 1
         and len(msk_workbooks) == 1
         and all(t.sheet_name is not None for t in source_tables)
         and all(t.sheet_name is not None for t in masked_tables)
     )
-    masked_by_sheet = {m.sheet_name: m for m in masked_tables if m.sheet_name is not None}
+    if single_wb_rename:
+        msk_by_sheet: Dict[str, int] = {
+            m.sheet_name: m_idx for m_idx, m in enumerate(masked_tables) if m.sheet_name is not None
+        }
+        for s_idx, s_t in enumerate(source_tables):
+            m_idx = msk_by_sheet.get(s_t.sheet_name or "")
+            if m_idx is not None and m_idx not in used_masked:
+                matched_pairs.append((s_idx, m_idx))
+                used_masked.add(m_idx)
+            else:
+                missing_sources.append(s_t.name)
+        for m_idx, m_t in enumerate(masked_tables):
+            if m_idx not in used_masked:
+                extra_masked.append(m_t.name)
+        return _TableMatchResult(matched_pairs, missing_sources, extra_masked, ambiguous_issues)
 
-    single_file_rename = (
-        len(source_tables) == 1
-        and len(masked_tables) == 1
-        and source_tables[0].sheet_name is None
-        and masked_tables[0].sheet_name is None
-    )
+    # General exact unique identity matching
+    msk_by_name: Dict[str, List[int]] = {}
+    for m_idx, m_t in enumerate(masked_tables):
+        msk_by_name.setdefault(m_t.name, []).append(m_idx)
 
-    for s_t in source_tables:
-        if s_t.name in masked_by_name:
-            matched[s_t.name] = masked_by_name[s_t.name]
-        elif single_wb_rename and s_t.sheet_name in masked_by_sheet:
-            matched[s_t.name] = masked_by_sheet[s_t.sheet_name]
-        elif single_file_rename:
-            matched[s_t.name] = masked_tables[0]
+    unmatched_src_indices: List[int] = []
+    for s_idx, s_t in enumerate(source_tables):
+        if s_idx in src_ambig:
+            continue
+        candidates = msk_by_name.get(s_t.name, [])
+        if len(candidates) == 1 and candidates[0] not in msk_ambig and candidates[0] not in used_masked:
+            m_idx = candidates[0]
+            matched_pairs.append((s_idx, m_idx))
+            used_masked.add(m_idx)
+        elif len(candidates) > 1 or any(c in msk_ambig for c in candidates):
+            # Already captured in msk_dup_issues; do not silently pick a candidate or treat as missing
+            continue
         else:
-            missing.append(s_t.name)
+            unmatched_src_indices.append(s_idx)
 
-    return matched, missing
+    src_ambig_names = {source_tables[i].name for i in src_ambig}
+    unmatched_msk_indices: List[int] = [
+        m_idx
+        for m_idx in range(len(masked_tables))
+        if m_idx not in used_masked
+        and m_idx not in msk_ambig
+        and masked_tables[m_idx].name not in src_ambig_names
+    ]
+
+    # Detect ambiguous multi-workbook renames (e.g., wb1.xlsx & wb2.xlsx renamed to wb1_masked.xlsx & wb2_masked.xlsx)
+    unmatched_src_wb_idxs = [i for i in unmatched_src_indices if source_tables[i].sheet_name is not None]
+    unmatched_msk_wb_idxs = [i for i in unmatched_msk_indices if masked_tables[i].sheet_name is not None]
+
+    ambiguous_wb_src_set: Set[int] = set()
+    ambiguous_wb_msk_set: Set[int] = set()
+    if unmatched_src_wb_idxs and unmatched_msk_wb_idxs and (len(src_workbooks) > 1 or len(msk_workbooks) > 1):
+        src_unmatched_wb_names = sorted(
+            {source_tables[i].workbook_name or source_tables[i].path.name for i in unmatched_src_wb_idxs}
+        )
+        msk_unmatched_wb_names = sorted(
+            {masked_tables[i].workbook_name or masked_tables[i].path.name for i in unmatched_msk_wb_idxs}
+        )
+        src_sheet_names = {source_tables[i].sheet_name for i in unmatched_src_wb_idxs}
+        msk_sheet_names = {masked_tables[i].sheet_name for i in unmatched_msk_wb_idxs}
+        if src_sheet_names & msk_sheet_names or (
+            len(src_unmatched_wb_names) >= 2 and len(msk_unmatched_wb_names) >= 2
+        ):
+            ambiguous_wb_src_set.update(unmatched_src_wb_idxs)
+            ambiguous_wb_msk_set.update(unmatched_msk_wb_idxs)
+            ambiguous_issues.append(
+                f"Ambiguous multi-workbook rename: unmatched source workbook(s) {src_unmatched_wb_names} "
+                f"and masked workbook(s) {msk_unmatched_wb_names} cannot be mapped unambiguously one-to-one "
+                "without matching workbook filenames."
+            )
+
+    for s_idx in unmatched_src_indices:
+        if s_idx not in ambiguous_wb_src_set:
+            missing_sources.append(source_tables[s_idx].name)
+
+    for m_idx in unmatched_msk_indices:
+        if m_idx not in ambiguous_wb_msk_set:
+            extra_masked.append(masked_tables[m_idx].name)
+
+    return _TableMatchResult(matched_pairs, missing_sources, extra_masked, ambiguous_issues)
 
 
-def verify_no_leaks(
+MASKED_EMAIL_LOCAL_RE = re.compile(r"^user_[0-9a-f]{8}$")
+
+
+def _validate_vault_schema(vault_data: object) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+    """
+    Validate the structure and field types of a local safe-table vault JSON object.
+    Returns (validated_vault_dict, None) on success or (None, privacy_safe_error) on failure.
+    """
+    if not isinstance(vault_data, dict):
+        return None, "Provided vault is malformed: top-level JSON value must be an object."
+
+    required_fields = ("version", "salt_fingerprint", "keys", "reverse_map")
+    missing_fields = [k for k in required_fields if k not in vault_data]
+    if missing_fields:
+        return (
+            None,
+            f"Provided vault is malformed: missing required field(s): {', '.join(missing_fields)}.",
+        )
+
+    version = vault_data.get("version")
+    if not isinstance(version, str) or version.strip() != "1.0":
+        return (
+            None,
+            "Provided vault is malformed or unsupported: 'version' must be string '1.0'.",
+        )
+
+    salt_fp = vault_data.get("salt_fingerprint")
+    if not isinstance(salt_fp, str) or not salt_fp.strip():
+        return (
+            None,
+            "Provided vault is malformed: 'salt_fingerprint' must be a non-empty string.",
+        )
+
+    keys = vault_data.get("keys")
+    if not isinstance(keys, list) or not all(isinstance(k, str) for k in keys):
+        return (
+            None,
+            "Provided vault is malformed: 'keys' must be a list of strings.",
+        )
+
+    reverse_map = vault_data.get("reverse_map")
+    if not isinstance(reverse_map, dict):
+        return (
+            None,
+            "Provided vault is malformed: 'reverse_map' must be a JSON object mapping pseudonyms to raw values.",
+        )
+
+    for k, v in reverse_map.items():
+        if not isinstance(k, str) or not isinstance(v, str) or not k.strip() or not v.strip():
+            return (
+                None,
+                "Provided vault is malformed: all 'reverse_map' keys and values must be non-empty strings.",
+            )
+        if k.strip() == v.strip():
+            return (
+                None,
+                "Provided vault is invalid: 'reverse_map' contains an identity mapping where a pseudonym equals its raw value.",
+            )
+
+    return vault_data, None
+
+
+def _validate_vault_consistency(
+    vault_data: Dict[str, Any],
+    source_tables: List[TableData],
+    masked_tables: List[TableData],
+    indexed_plans: List[Dict[str, Tuple[str, str]]],
+    match_res: _TableMatchResult,
+    effective_keys: List[str],
+    all_source_raws: Set[str],
+    verify_matcher: EntityMatcher,
+) -> Optional[str]:
+    """
+    Validate that a structurally valid vault is consistent with the source-derived
+    sensitive values and masked outputs being verified (privacy-safe: never exposes
+    raw values or vault entries).
+    """
+    reverse_map: Dict[str, str] = vault_data["reverse_map"]
+    vault_keys = {k for k in vault_data["keys"] if k}
+    verify_keys = {k for k in effective_keys if k}
+    if vault_keys != verify_keys:
+        return (
+            "Provided vault is inconsistent with verification configuration: "
+            "vault 'keys' do not match the effective verification join keys."
+        )
+
+    if not all_source_raws:
+        return None
+
+    if not reverse_map:
+        return (
+            "Provided vault is inconsistent with source data: "
+            "vault 'reverse_map' is empty while source tables contain sensitive values."
+        )
+
+    vault_pseudos = {k.strip() for k in reverse_map.keys()}
+    vault_raws = {v.strip() for v in reverse_map.values()}
+
+    # Reject any vault attempting to declare a raw source value (exact or full-span match
+    # under active verification matching rules) as a pseudonym
+    if any(p in all_source_raws or verify_matcher.has_full_span_match(p) for p in vault_pseudos):
+        return (
+            "Provided vault is inconsistent with source data: "
+            "one or more vault pseudonym keys collide directly with raw source sensitive values."
+        )
+
+    missing_source_raws = all_source_raws - vault_raws
+    if missing_source_raws:
+        return (
+            f"Provided vault is inconsistent with source data: "
+            f"{len(missing_source_raws)} inspected source sensitive value(s) are not represented in the vault."
+        )
+
+    # Check consistency between matched source/masked structured cells and vault reverse_map
+    checked_structured_cells = 0
+    mismatched_structured_cells = 0
+    has_scrub_only_tables = True
+    scrub_pseudos_seen = 0
+
+    for s_idx, m_idx in match_res.matched_pairs:
+        s_t = source_tables[s_idx]
+        m_t = masked_tables[m_idx]
+        if len(s_t.rows) != len(m_t.rows):
+            continue
+        t_plan = indexed_plans[s_idx]
+        msk_col_set = set(m_t.columns)
+        pseudo_cols = [
+            c for c in dict.fromkeys(s_t.columns)
+            if t_plan.get(c, ("keep", ""))[0] == "pseudonymize" and c in msk_col_set
+        ]
+        if pseudo_cols:
+            has_scrub_only_tables = False
+            for s_row, m_row in zip(s_t.rows, m_t.rows):
+                for col in pseudo_cols:
+                    s_val = s_row.get(col, "").strip()
+                    m_val = m_row.get(col, "").strip()
+                    if not s_val or not m_val:
+                        continue
+                    # Leave exact unmasked cells to leak detection (FAIL) rather than vault mismatch
+                    if m_val == s_val:
+                        continue
+                    checked_structured_cells += 1
+                    mapped_raw = reverse_map.get(m_val)
+                    if mapped_raw is None or mapped_raw.strip() != s_val:
+                        mismatched_structured_cells += 1
+
+    if mismatched_structured_cells > 0:
+        return (
+            f"Provided vault is inconsistent with masked output: "
+            f"{mismatched_structured_cells} of {checked_structured_cells} masked structured cell(s) "
+            "do not match vault reverse_map entries (check that the vault came from the matching mask run)."
+        )
+
+    # For scrub-only datasets with no structured pseudonymized cells, confirm at least one
+    # vault pseudonym for a source value actually appears in masked free-text cells.
+    if has_scrub_only_tables and checked_structured_cells == 0:
+        relevant_pseudos = [
+            EntityEntry(raw=p.strip(), replacement="", category="vault", case_sensitive=True)
+            for p, raw in reverse_map.items()
+            if raw.strip() in all_source_raws and is_eligible_for_free_text(p.strip())
+        ]
+        if relevant_pseudos:
+            probe_matcher = EntityMatcher.build(relevant_pseudos)
+            for s_idx, m_idx in match_res.matched_pairs:
+                s_t = source_tables[s_idx]
+                m_t = masked_tables[m_idx]
+                t_plan = indexed_plans[s_idx]
+                scrub_cols = [
+                    c for c in dict.fromkeys(s_t.columns)
+                    if t_plan.get(c, ("keep", ""))[0] == "scrub_text" and c in m_t.columns
+                ]
+                for m_row in m_t.rows:
+                    for col in scrub_cols:
+                        if probe_matcher.find_first(m_row.get(col, "")) is not None:
+                            scrub_pseudos_seen += 1
+                            break
+                    if scrub_pseudos_seen > 0:
+                        break
+                if scrub_pseudos_seen > 0:
+                    break
+            if scrub_pseudos_seen == 0:
+                return (
+                    "Provided vault is inconsistent with masked output: "
+                    "none of the vault pseudonyms for source values were found in the masked free-text columns."
+                )
+
+    return None
+
+
+def _email_local_part_leaked(src_email: str, masked_cell: str) -> Optional[int]:
+    """
+    Return the length of a leaked raw email local part when a masked cell in an
+    eligible email column still exposes the source email's local part; otherwise None.
+    """
+    src_clean = src_email.strip()
+    if "@" not in src_clean:
+        return None
+    src_local = src_clean.split("@", 1)[0].strip()
+    if not src_local:
+        return None
+
+    msk_clean = masked_cell.strip()
+    if not msk_clean:
+        return None
+    msk_local = msk_clean.split("@", 1)[0].strip() if "@" in msk_clean else msk_clean
+    if not msk_local:
+        return None
+
+    if msk_local.casefold() == src_local.casefold():
+        return len(src_local)
+
+    if len(src_local) >= 4:
+        # Never false-flag standard safe-table pseudonym local part 'user_<8hex>' for raw local 'user'
+        if src_local.casefold() == "user" and MASKED_EMAIL_LOCAL_RE.fullmatch(msk_local):
+            return None
+        if re.search(rf"(?<![A-Za-z0-9]){re.escape(src_local)}(?![A-Za-z0-9])", msk_local, re.IGNORECASE):
+            return len(src_local)
+
+    return None
+
+
+def _preserved_email_domain_span(
+    cell: str,
+    expected_domain: Optional[str],
+    allowed_domains: Set[str],
+) -> Optional[Tuple[int, int]]:
+    """
+    Return the character span (start, end) covering '@<domain>' inside `cell` when
+    `cell` is a masked email whose domain matches an intentionally preserved source
+    email domain; otherwise None.
+    """
+    if "@" not in cell:
+        return None
+    stripped = cell.strip()
+    if "@" not in stripped:
+        return None
+    local_part, domain_part = stripped.rsplit("@", 1)
+    if not local_part or not domain_part:
+        return None
+    dom_low = domain_part.lower()
+    if expected_domain is not None:
+        if dom_low != expected_domain:
+            return None
+    elif dom_low not in allowed_domains:
+        return None
+
+    at_pos = cell.rfind("@")
+    end_pos = len(cell.rstrip())
+    if at_pos >= 0 and end_pos > at_pos + 1:
+        return (at_pos, end_pos)
+    return None
+
+
+def _verify_no_leaks_impl(
     source_tables: List[TableData],
     masked_tables: List[TableData],
     plans: Optional[Dict[str, Dict[str, Tuple[str, str]]]] = None,
     config: Optional[MaskConfig] = None,
     auto_infer_keys: bool = True,
     extra_warnings: Optional[List[str]] = None,
+    known_pseudonyms: Optional[Iterable[str]] = None,
+    vault_data: Optional[object] = None,
+    vault_provided: bool = False,
 ) -> LeakCheckResult:
-    """
-    Check that exact raw values from inspected structured sensitive columns and
-    regex-detected free-text tokens do not appear verbatim in masked outputs.
-
-    Fail-closed design: never returns status="pass" (passed=True) when zero
-    sensitive values were checked, when no relevant sensitive/free-text columns
-    were evaluated, when a source table/sheet is missing from masked_tables, or
-    when a configured sensitive/free-text column was skipped.
-    """
+    """Internal implementation shared by public verify_no_leaks() and CLI verify --vault."""
     warnings: List[str] = list(extra_warnings or [])
+    structural_issues: List[str] = []
 
+    effective_keys: List[str]
+    preserve_domain = bool(config.preserve_domain) if config is not None else False
+
+    indexed_plans: List[Dict[str, Tuple[str, str]]]
     if plans is None:
         if config is None:
             inferred_keys = infer_shared_keys(source_tables) if auto_infer_keys else []
@@ -894,9 +1461,12 @@ def verify_no_leaks(
                 preserve_domain=config.preserve_domain,
                 number_format=config.number_format,
             )
-        _, plans, _, plan_warnings = build_column_plans(source_tables, effective_cfg)
+        effective_keys = list(effective_cfg.keys)
+        _, indexed_plans, _, plan_warnings = _build_column_plans_indexed(source_tables, effective_cfg)
         warnings.extend(plan_warnings)
     else:
+        effective_keys = list(config.keys) if config is not None else []
+        indexed_plans = [plans.get(t.name, {}) for t in source_tables]
         if config is not None:
             all_source_cols = {c for t in source_tables for c in t.columns}
             configured_sensitive = sorted(
@@ -909,8 +1479,8 @@ def verify_no_leaks(
                         warnings.append(msg)
                 else:
                     checked_anywhere = any(
-                        plans.get(t.name, {}).get(col, ("keep", ""))[0] in {"pseudonymize", "scrub_text"}
-                        for t in source_tables
+                        indexed_plans[i].get(col, ("keep", ""))[0] in {"pseudonymize", "scrub_text"}
+                        for i, t in enumerate(source_tables)
                         if col in t.columns
                     )
                     if not checked_anywhere:
@@ -918,96 +1488,342 @@ def verify_no_leaks(
                         if msg not in warnings:
                             warnings.append(msg)
 
-    matched_tables, missing_tables = _match_source_to_masked_tables(source_tables, masked_tables)
-    for m_name in missing_tables:
-        warnings.append(
-            f"Source table/sheet '{m_name}' is missing from masked output and could not be verified."
+    match_res = _match_source_to_masked_tables(source_tables, masked_tables)
+    warnings.extend(match_res.ambiguous_issues)
+
+    for m_name in match_res.missing_sources:
+        structural_issues.append(
+            f"Source table/sheet '{m_name}' is missing from masked output."
+        )
+    for e_name in match_res.extra_masked:
+        structural_issues.append(
+            f"Unexpected masked table/sheet '{e_name}' has no matching source counterpart."
         )
 
-    sensitive_raw: Set[str] = set()
-    short_raw_by_col: Dict[Tuple[str, str], Set[str]] = {}
+    # Check duplicate column names on source and masked tables
+    src_dup_col_flags: Dict[int, bool] = {}
+    for s_idx, s_t in enumerate(source_tables):
+        dups = _find_duplicate_columns(s_t.columns)
+        src_dup_col_flags[s_idx] = bool(dups)
+        if dups:
+            dup_desc = "; ".join(
+                f"'{col}' at columns {', '.join(str(p) for p in pos)}" for col, pos in dups.items()
+            )
+            structural_issues.append(
+                f"Duplicate column name(s) in source table/sheet '{s_t.name}': {dup_desc}."
+            )
+
+    msk_dup_col_flags: Dict[int, bool] = {}
+    for m_idx, m_t in enumerate(masked_tables):
+        dups = _find_duplicate_columns(m_t.columns)
+        msk_dup_col_flags[m_idx] = bool(dups)
+        if dups:
+            dup_desc = "; ".join(
+                f"'{col}' at columns {', '.join(str(p) for p in pos)}" for col, pos in dups.items()
+            )
+            structural_issues.append(
+                f"Duplicate column name(s) in masked table/sheet '{m_t.name}': {dup_desc}."
+            )
+
+    # Structural integrity checks across EVERY matched pair (including non-PII tables)
+    matched_by_src_idx: Dict[int, TableData] = {}
+    matched_src_idx_by_msk_idx: Dict[int, int] = {}
+    for s_idx, m_idx in match_res.matched_pairs:
+        s_t = source_tables[s_idx]
+        m_t = masked_tables[m_idx]
+        matched_by_src_idx[s_idx] = m_t
+        matched_src_idx_by_msk_idx[m_idx] = s_idx
+        pair_label = f"'{s_t.name}'" if s_t.name == m_t.name else f"'{s_t.name}' -> '{m_t.name}'"
+
+        # 1. Row-count parity
+        if len(s_t.rows) != len(m_t.rows):
+            structural_issues.append(
+                f"Row count mismatch for {pair_label}: source has {len(s_t.rows)} row(s), "
+                f"masked output has {len(m_t.rows)} row(s)."
+            )
+
+        # 2. Full ordered column schema parity (all columns, sensitive and non-sensitive)
+        src_col_set = set(s_t.columns)
+        msk_col_set = set(m_t.columns)
+        missing_cols = list(dict.fromkeys(c for c in s_t.columns if c not in msk_col_set))
+        extra_cols = list(dict.fromkeys(c for c in m_t.columns if c not in src_col_set))
+        if missing_cols:
+            cols_disp = ", ".join(f"'{c}'" for c in missing_cols)
+            structural_issues.append(
+                f"Missing column(s) in masked output for {pair_label}: {cols_disp}."
+            )
+        if extra_cols:
+            cols_disp = ", ".join(f"'{c}'" for c in extra_cols)
+            structural_issues.append(
+                f"Unexpected additional column(s) in masked output for {pair_label}: {cols_disp}."
+            )
+        if (
+            not missing_cols
+            and not extra_cols
+            and not src_dup_col_flags.get(s_idx)
+            and not msk_dup_col_flags.get(m_idx)
+            and m_t.columns != s_t.columns
+        ):
+            structural_issues.append(
+                f"Column order mismatch for {pair_label}: source columns {s_t.columns} "
+                f"do not match masked column order {m_t.columns}."
+            )
+
+    exact_sensitive_set: Set[str] = set()
+    all_source_raws: Set[str] = set()
+    verify_entries: List[EntityEntry] = []
+    seen_verify_entries: Set[Tuple[str, str, bool]] = set()
+    short_exact_by_col: Dict[Tuple[int, str], Set[str]] = {}
     checked_columns: Dict[str, List[str]] = {}
     checked_free_text_columns: Dict[str, List[str]] = {}
+    source_email_domains_by_col: Dict[Tuple[int, str], Set[str]] = {}
 
-    for s_t in source_tables:
-        t_plan = plans.get(s_t.name, {})
-        pseudo_cols = [c for c in s_t.columns if t_plan.get(c, ("keep", ""))[0] == "pseudonymize"]
-        scrub_cols = [c for c in s_t.columns if t_plan.get(c, ("keep", ""))[0] == "scrub_text"]
+    for s_idx, s_t in enumerate(source_tables):
+        t_plan = indexed_plans[s_idx]
+        unique_cols = list(dict.fromkeys(s_t.columns))
+        pseudo_cols = [c for c in unique_cols if t_plan.get(c, ("keep", ""))[0] == "pseudonymize"]
+        scrub_cols = [c for c in unique_cols if t_plan.get(c, ("keep", ""))[0] == "scrub_text"]
 
         if pseudo_cols:
-            checked_columns[s_t.name] = pseudo_cols
+            existing_p = checked_columns.get(s_t.name, [])
+            checked_columns[s_t.name] = list(dict.fromkeys(existing_p + pseudo_cols))
         if scrub_cols:
-            checked_free_text_columns[s_t.name] = scrub_cols
-
-        matched_m = matched_tables.get(s_t.name)
-        if matched_m is not None:
-            masked_col_set = set(matched_m.columns)
-            for col in pseudo_cols + scrub_cols:
-                if col not in masked_col_set:
-                    warnings.append(
-                        f"Column '{col}' from source '{s_t.name}' is missing from masked output '{matched_m.name}'."
-                    )
+            existing_s = checked_free_text_columns.get(s_t.name, [])
+            checked_free_text_columns[s_t.name] = list(dict.fromkeys(existing_s + scrub_cols))
 
         for row in s_t.rows:
             for col in pseudo_cols:
                 v = row.get(col, "").strip()
                 if not v:
                     continue
-                if len(v) >= 4:
-                    sensitive_raw.add(v)
+                all_source_raws.add(v)
+                _, cat = t_plan.get(col, ("pseudonymize", "generic"))
+                if cat == "email" and "@" in v:
+                    dom = v.rsplit("@", 1)[1].strip().lower()
+                    if dom:
+                        source_email_domains_by_col.setdefault((s_idx, col), set()).add(dom)
+                if is_eligible_for_free_text(v):
+                    exact_sensitive_set.add(v)
+                    cs = is_short_entity_case_sensitive(v, cat)
+                    ekey = (v, cat, cs)
+                    if ekey not in seen_verify_entries:
+                        seen_verify_entries.add(ekey)
+                        verify_entries.append(
+                            EntityEntry(raw=v, replacement="", category=cat, case_sensitive=cs)
+                        )
                 else:
-                    short_raw_by_col.setdefault((s_t.name, col), set()).add(v)
+                    short_exact_by_col.setdefault((s_idx, col), set()).add(v)
 
             for col in scrub_cols:
                 cell = row.get(col, "")
                 if not cell:
                     continue
-                for _, token in detect_pii_in_text(cell):
+                for pii_type, token in detect_pii_in_text(cell):
                     tok = token.strip()
                     if not tok:
                         continue
-                    if len(tok) >= 4:
-                        sensitive_raw.add(tok)
+                    all_source_raws.add(tok)
+                    if is_eligible_for_free_text(tok):
+                        exact_sensitive_set.add(tok)
+                        cs = is_short_entity_case_sensitive(tok, pii_type)
+                        ekey = (tok, pii_type, cs)
+                        if ekey not in seen_verify_entries:
+                            seen_verify_entries.add(ekey)
+                            verify_entries.append(
+                                EntityEntry(raw=tok, replacement="", category=pii_type, case_sensitive=cs)
+                            )
                     else:
-                        short_raw_by_col.setdefault((s_t.name, col), set()).add(tok)
+                        short_exact_by_col.setdefault((s_idx, col), set()).add(tok)
 
-    short_value_count = sum(len(vs) for vs in short_raw_by_col.values())
-    total_checked_values = len(sensitive_raw) + short_value_count
+    short_value_count = sum(len(vs) for vs in short_exact_by_col.values())
+    total_checked_values = len(exact_sensitive_set) + short_value_count
 
-    secret_patterns = [
-        (s, re.compile(rf"(?<![A-Za-z0-9]){re.escape(s)}(?![A-Za-z0-9])"))
-        for s in sensitive_raw
-    ]
+    verify_matcher = EntityMatcher.build(verify_entries)
+
+    # Validate optional vault (used by standalone CLI `verify --vault`) without trusting invalid/mismatched vaults
+    effective_known_pseudonyms: Optional[Iterable[str]] = known_pseudonyms
+    if vault_provided:
+        validated_vault, schema_err = _validate_vault_schema(vault_data)
+        if schema_err is not None:
+            warnings.append(schema_err)
+        else:
+            assert validated_vault is not None
+            cons_err = _validate_vault_consistency(
+                validated_vault,
+                source_tables,
+                masked_tables,
+                indexed_plans,
+                match_res,
+                effective_keys,
+                all_source_raws,
+                verify_matcher,
+            )
+            if cons_err is not None:
+                warnings.append(cons_err)
+            else:
+                effective_known_pseudonyms = validated_vault["reverse_map"].keys()
+
+    # Build exact case-sensitive pseudonym matcher once when trusted known_pseudonyms are supplied
+    known_pseudonym_set: Set[str] = set()
+    pseudonym_matcher: Optional[EntityMatcher] = None
+    colliding_known_pseudonyms = 0
+    if effective_known_pseudonyms is not None:
+        pseudo_entries: List[EntityEntry] = []
+        for p_raw in effective_known_pseudonyms:
+            if not isinstance(p_raw, str):
+                continue
+            p_clean = p_raw.strip()
+            if not p_clean or not is_eligible_for_free_text(p_clean):
+                continue
+            # Never allow a raw sensitive value (exact or full-span match under verify_matcher)
+            # to be whitelisted as a pseudonym.
+            if p_clean in all_source_raws or verify_matcher.has_full_span_match(p_clean):
+                colliding_known_pseudonyms += 1
+                continue
+            if p_clean not in known_pseudonym_set:
+                known_pseudonym_set.add(p_clean)
+                pseudo_entries.append(
+                    EntityEntry(raw=p_clean, replacement="", category="pseudonym", case_sensitive=True)
+                )
+        if pseudo_entries:
+            pseudonym_matcher = EntityMatcher.build(pseudo_entries)
+        if colliding_known_pseudonyms > 0:
+            warnings.append(
+                f"Rejected {colliding_known_pseudonyms} known pseudonym(s) that collide full-span "
+                "with raw source sensitive value(s) under active verification matching rules."
+            )
 
     leaks: List[Dict[str, str]] = []
 
-    for m_t in masked_tables:
+    for m_idx, m_t in enumerate(masked_tables):
+        s_idx = matched_src_idx_by_msk_idx.get(m_idx)
+        m_plan = indexed_plans[s_idx] if s_idx is not None else {}
+        s_t = source_tables[s_idx] if s_idx is not None else None
+        aligned_rows = s_t is not None and len(s_t.rows) == len(m_t.rows)
+
         for r_idx, row in enumerate(m_t.rows, start=1):
+            src_row = s_t.rows[r_idx - 1] if (aligned_rows and s_t is not None) else None
             for col, cell in row.items():
                 if not cell:
                     continue
-                for secret, pat in secret_patterns:
-                    if secret in cell and pat.search(cell):
+                col_action, col_cat = m_plan.get(col, ("", ""))
+
+                # Respect explicit keep_columns from this table's effective column plan:
+                # do not apply global person-name/company/address/entity matching to explicitly kept columns.
+                if col_action == "keep" and col_cat == "explicit_keep":
+                    continue
+
+                stripped = cell.strip()
+                is_email_col = col_action == "pseudonymize" and col_cat == "email"
+
+                # 1. Fast O(1) exact set lookup for full-cell raw matches first
+                if stripped in exact_sensitive_set:
+                    leaks.append(
+                        {
+                            "table": m_t.name,
+                            "row": str(r_idx),
+                            "column": col,
+                            "detail": f"Masked cell still contains exact raw value of length {len(stripped)}",
+                        }
+                    )
+                    if len(leaks) >= 25:
+                        break
+                    continue
+
+                # 2. For eligible email columns, ensure the raw email local part was not left intact
+                if is_email_col and src_row is not None:
+                    src_email_val = src_row.get(col, "")
+                    leaked_local_len = _email_local_part_leaked(src_email_val, cell)
+                    if leaked_local_len is not None:
                         leaks.append(
                             {
                                 "table": m_t.name,
                                 "row": str(r_idx),
                                 "column": col,
-                                "detail": f"Masked cell still contains exact raw value of length {len(secret)}",
+                                "detail": f"Masked email cell still contains raw local part of length {leaked_local_len}",
                             }
                         )
                         if len(leaks) >= 25:
                             break
-                if len(leaks) >= 25:
-                    break
+                        continue
+
+                # 3. Single-pass, token-bounded, case/whitespace-aware scan for embedded or variant matches
+                first_hit = verify_matcher.find_first(cell)
+                if first_hit is None:
+                    continue
+
+                # Determine legitimate suppression spans:
+                # 1. Generated pseudonym spans (may suppress only strictly contained partial overlaps,
+                #    never a full-span raw match equal to the pseudonym itself).
+                # 2. Preserved '@domain' span in eligible email columns when preserve_domain=True.
+                pseudo_spans: List[Tuple[int, int]] = []
+                if pseudonym_matcher is not None:
+                    for pm in pseudonym_matcher.find_matches(cell):
+                        if pm.matched_text in known_pseudonym_set:
+                            pseudo_spans.append((pm.start, pm.end))
+
+                domain_spans: List[Tuple[int, int]] = []
+                if preserve_domain and is_email_col and s_idx is not None:
+                    expected_dom: Optional[str] = None
+                    if src_row is not None:
+                        s_em = src_row.get(col, "").strip()
+                        if "@" in s_em:
+                            expected_dom = s_em.rsplit("@", 1)[1].strip().lower()
+                    dom_span = _preserved_email_domain_span(
+                        cell,
+                        expected_domain=expected_dom,
+                        allowed_domains=source_email_domains_by_col.get((s_idx, col), set()),
+                    )
+                    if dom_span is not None:
+                        domain_spans.append(dom_span)
+
+                if not pseudo_spans and not domain_spans:
+                    leaks.append(
+                        {
+                            "table": m_t.name,
+                            "row": str(r_idx),
+                            "column": col,
+                            "detail": f"Masked cell still contains raw sensitive value of length {len(first_hit.matched_text)}",
+                        }
+                    )
+                    if len(leaks) >= 25:
+                        break
+                    continue
+
+                # Span-aware check across ALL overlapping candidate raw matches so a suppressed
+                # prefix match can never shadow a partially overlapping raw leak extending past it.
+                all_raw_matches = verify_matcher.find_all_matches(cell)
+
+                def _match_is_suppressed(rm: EntityMatch) -> bool:
+                    for p_start, p_end in pseudo_spans:
+                        if p_start <= rm.start and rm.end <= p_end and (rm.start != p_start or rm.end != p_end):
+                            return True
+                    for d_start, d_end in domain_spans:
+                        if d_start <= rm.start and rm.end <= d_end:
+                            return True
+                    return False
+
+                uncovered = [rm for rm in all_raw_matches if not _match_is_suppressed(rm)]
+                if uncovered:
+                    leaks.append(
+                        {
+                            "table": m_t.name,
+                            "row": str(r_idx),
+                            "column": col,
+                            "detail": f"Masked cell still contains raw sensitive value of length {len(uncovered[0].matched_text)}",
+                        }
+                    )
+                    if len(leaks) >= 25:
+                        break
             if len(leaks) >= 25:
                 break
         if len(leaks) >= 25:
             break
 
-    if len(leaks) < 25 and short_raw_by_col:
-        for (src_name, col), short_vals in short_raw_by_col.items():
-            m_t = matched_tables.get(src_name)
+    # Check 1-character raw values strictly within their originating structured column via O(1) set lookup
+    if len(leaks) < 25 and short_exact_by_col:
+        for (src_idx, col), short_vals in short_exact_by_col.items():
+            m_t = matched_by_src_idx.get(src_idx)
             if m_t is None or col not in m_t.columns:
                 continue
             for r_idx, row in enumerate(m_t.rows, start=1):
@@ -1035,7 +1851,7 @@ def verify_no_leaks(
             "Zero non-empty raw sensitive values were found to test (note: free-text verification checks structured entities and standard regex patterns, not standalone prose names)."
         )
 
-    if leaks:
+    if leaks or structural_issues:
         status = "fail"
         passed = False
     elif warnings:
@@ -1053,6 +1869,47 @@ def verify_no_leaks(
         checked_columns=checked_columns,
         checked_free_text_columns=checked_free_text_columns,
         warnings=warnings,
+        structural_issues=structural_issues,
+    )
+
+
+def verify_no_leaks(
+    source_tables: List[TableData],
+    masked_tables: List[TableData],
+    plans: Optional[Dict[str, Dict[str, Tuple[str, str]]]] = None,
+    config: Optional[MaskConfig] = None,
+    auto_infer_keys: bool = True,
+    extra_warnings: Optional[List[str]] = None,
+    known_pseudonyms: Optional[Iterable[str]] = None,
+) -> LeakCheckResult:
+    """
+    Verify structural integrity (1-to-1 table/worksheet matching, row counts, ordered
+    column schemas, duplicate column rejection) and check that raw values from inspected
+    structured sensitive columns and regex-detected free-text tokens do not appear in
+    masked outputs.
+
+    When `known_pseudonyms` is provided, raw matches completely contained inside an exact
+    case-sensitive generated pseudonym span are suppressed while any genuine occurrence
+    outside or extending beyond that span is still flagged.
+
+    Status rules:
+    - FAIL: genuine raw-value leak detected OR confirmed structural failure (missing
+      expected table/sheet, unexpected extra table/sheet, row-count mismatch, missing/extra/
+      reordered columns, or duplicate column names).
+    - INCONCLUSIVE: duplicate/ambiguous table identities, ambiguous multi-workbook renames,
+      zero sensitive columns or values inspected, skipped configured sensitive columns,
+      or an invalid/inconsistent vault.
+    - PASS: unambiguous 1-to-1 matching, all structural checks pass, meaningful inspection
+      scope covered, and 0 residual leaks found.
+    """
+    return _verify_no_leaks_impl(
+        source_tables,
+        masked_tables,
+        plans=plans,
+        config=config,
+        auto_infer_keys=auto_infer_keys,
+        extra_warnings=extra_warnings,
+        known_pseudonyms=known_pseudonyms,
     )
 
 
@@ -1070,7 +1927,11 @@ def unmask_rows(
         return table, 0
 
     target_cols = set(columns) if columns else set(table.columns)
-    ordered_tokens = sorted(reverse_map.keys(), key=len, reverse=True)
+    unmask_matcher = EntityMatcher.build(
+        EntityEntry(raw=tok, replacement=orig, category="vault", case_sensitive=True)
+        for tok, orig in reverse_map.items()
+        if tok
+    )
     replacements_made = 0
     new_rows: List[Dict[str, str]] = []
 
@@ -1086,12 +1947,10 @@ def unmask_rows(
                 new_row[col] = reverse_map[val]
                 replacements_made += 1
             else:
-                updated = val
-                for tok in ordered_tokens:
-                    if tok in updated:
-                        updated = updated.replace(tok, reverse_map[tok])
-                        replacements_made += 1
-                new_row[col] = updated
+                updated, cnt = unmask_matcher.replace(val)
+                if cnt > 0:
+                    new_row[col] = updated
+                    replacements_made += cnt
         new_rows.append(new_row)
 
     return (

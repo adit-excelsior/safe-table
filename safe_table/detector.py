@@ -7,7 +7,9 @@ from typing import Dict, List, Optional, Tuple
 from .io_utils import TableData
 from .numeric import parse_numeric
 
-EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
+EMAIL_RE = re.compile(
+    r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9_%+-][A-Za-z0-9._%+-]*@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}\b"
+)
 PHONE_RE = re.compile(
     r"(?<!\w)(?:\+?\d{1,3}[\s.-]?)?(?:\(\d{2,4}\)|\d{2,4})[\s.-]\d{3,4}[\s.-]\d{3,4}(?!\w)"
 )
@@ -96,8 +98,9 @@ def looks_like_card(value: str) -> bool:
 def detect_pii_in_text(text: str) -> List[Tuple[str, str]]:
     """Return list of (pii_type, matched_substring) found inside free text."""
     hits: List[Tuple[str, str]] = []
-    for m in EMAIL_RE.finditer(text):
-        hits.append(("email", m.group(0)))
+    if "@" in text:
+        for m in EMAIL_RE.finditer(text):
+            hits.append(("email", m.group(0)))
     for m in SSN_RE.finditer(text):
         hits.append(("ssn", m.group(0)))
     for m in IPV4_RE.finditer(text):
@@ -157,7 +160,7 @@ def scan_table(
 
         # 1. Content pattern checks (strongest evidence)
         if n > 0:
-            email_hits = sum(1 for v in non_empty if EMAIL_RE.fullmatch(v))
+            email_hits = sum(1 for v in non_empty if "@" in v and EMAIL_RE.fullmatch(v))
             if email_hits / n >= 0.4:
                 findings.append(
                     ColumnFinding(

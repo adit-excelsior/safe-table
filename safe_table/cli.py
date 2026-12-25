@@ -10,7 +10,7 @@ from typing import Dict, List, Optional
 from . import __version__
 from .csv_io import validate_delimiter, validate_encoding
 from .detector import scan_table
-from .engine import MaskConfig, MaskingEngine, unmask_rows, verify_no_leaks
+from .engine import MaskConfig, MaskingEngine, _verify_no_leaks_impl, unmask_rows, verify_no_leaks
 from .io_utils import (
     discover_table_files,
     infer_shared_keys,
@@ -313,6 +313,10 @@ def _cmd_mask(args: argparse.Namespace) -> int:
                 for w in js.warnings:
                     print(f"  Warning: {w}", file=sys.stderr)
 
+    if result.warnings:
+        for w in result.warnings:
+            print(f"  Warning: {w}", file=sys.stderr)
+
     lc = result.leak_check
     if lc.status == "pass":
         print(
@@ -327,10 +331,18 @@ def _cmd_mask(args: argparse.Namespace) -> int:
         for w in lc.warnings:
             print(f"    - {w}", file=sys.stderr)
     else:
+        fail_parts: List[str] = []
+        if lc.leaks_found:
+            fail_parts.append(f"{len(lc.leaks_found)} residual match(es)")
+        if lc.structural_issues:
+            fail_parts.append(f"{len(lc.structural_issues)} structural failure(s)")
+        fail_summary = " and ".join(fail_parts) or "verification failure"
         print(
             f"  Leak check ({lc.checked_values} raw values inspected): FAIL "
-            f"({len(lc.leaks_found)} residual match(es) detected)"
+            f"({fail_summary} detected)"
         )
+        for issue in lc.structural_issues:
+            print(f"    - Structural failure: {issue}", file=sys.stderr)
         for w in lc.warnings:
             print(f"    - Warning: {w}", file=sys.stderr)
 
@@ -445,8 +457,35 @@ def _cmd_verify(args: argparse.Namespace) -> int:
         mask_columns=mask_cols,
         keep_columns=keep_cols,
         scrub_columns=scrub_cols,
+        preserve_domain=bool(cfg_data.get("preserve_domain", False)),
     )
-    res = verify_no_leaks(src_tables, msk_tables, config=verify_cfg, auto_infer_keys=False)
+
+    vault_warnings: List[str] = []
+    vault_data: Optional[object] = None
+    vault_provided = False
+    if args.vault:
+        vault_path = Path(args.vault)
+        try:
+            vault_data = json.loads(vault_path.read_text(encoding="utf-8"))
+            vault_provided = True
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            vault_warnings.append(
+                f"Provided vault file '{vault_path}' could not be read or parsed as valid JSON; "
+                "vault-assisted pseudonym matching was not applied."
+            )
+
+    if vault_provided or vault_warnings:
+        res = _verify_no_leaks_impl(
+            src_tables,
+            msk_tables,
+            config=verify_cfg,
+            auto_infer_keys=False,
+            extra_warnings=vault_warnings,
+            vault_data=vault_data,
+            vault_provided=vault_provided,
+        )
+    else:
+        res = verify_no_leaks(src_tables, msk_tables, config=verify_cfg, auto_infer_keys=False)
 
     if res.status == "pass":
         print(
@@ -456,9 +495,10 @@ def _cmd_verify(args: argparse.Namespace) -> int:
         print(f"  Inspected structured columns: {_format_checked_cols(res.checked_columns)}")
         print(f"  Inspected free-text columns : {_format_checked_cols(res.checked_free_text_columns)}")
         print(
-            "  Scope note: PASS confirms only that no exact raw values from the inspected columns or "
-            "regex-detected free-text tokens appeared verbatim in the masked output; it does not "
-            "guarantee zero PII in unclassified columns or standalone prose."
+            "  Scope note: PASS confirms one-to-one table/sheet structural parity (row counts and "
+            "ordered column schemas) and that no inspected raw values or regex-detected free-text "
+            "tokens appeared verbatim in the masked output; it does not guarantee zero PII in "
+            "unclassified columns or standalone prose and does not prove record-by-record identity."
         )
         return 0
 
@@ -477,13 +517,29 @@ def _cmd_verify(args: argparse.Namespace) -> int:
         )
         return 2
 
-    print(
-        f"FAIL: Detected {len(res.leaks_found)} residual raw value match(es) across "
-        f"{res.checked_values} inspected raw value(s):",
-        file=sys.stderr,
-    )
+    if res.leaks_found and res.structural_issues:
+        print(
+            f"FAIL: Detected {len(res.leaks_found)} residual raw value match(es) and "
+            f"{len(res.structural_issues)} structural integrity failure(s) across "
+            f"{res.checked_values} inspected raw value(s):",
+            file=sys.stderr,
+        )
+    elif res.structural_issues:
+        print(
+            f"FAIL: Detected {len(res.structural_issues)} structural integrity failure(s) across "
+            f"{res.checked_values} inspected raw value(s):",
+            file=sys.stderr,
+        )
+    else:
+        print(
+            f"FAIL: Detected {len(res.leaks_found)} residual raw value match(es) across "
+            f"{res.checked_values} inspected raw value(s):",
+            file=sys.stderr,
+        )
     for leak in res.leaks_found:
         print(f"  - {leak['table']} row {leak['row']} col '{leak['column']}': {leak['detail']}", file=sys.stderr)
+    for issue in res.structural_issues:
+        print(f"  - Structural failure: {issue}", file=sys.stderr)
     for w in res.warnings:
         print(f"  - Warning: {w}", file=sys.stderr)
     return 1
@@ -557,6 +613,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_verify.add_argument("--delimiter", default=None, help="Explicit single-character delimiter for CSV/TSV source and masked files (e.g., ';', '|', '\\t')")
     p_verify.add_argument("--encoding", default=None, help="Explicit text encoding override for CSV/TSV source files (e.g., cp1252, latin-1; default strict UTF-8 with UTF-8/UTF-16 BOM support)")
     p_verify.add_argument("--masked-encoding", default=None, help="Explicit text encoding override for CSV/TSV masked files (default strict UTF-8 with UTF-8/UTF-16 BOM support)")
+    p_verify.add_argument("--vault", default=None, help="Optional matching local vault JSON from the mask run for pseudonym-aware span verification")
     p_verify.add_argument("--config", default=None, help="Optional JSON policy file matching your mask run")
     p_verify.set_defaults(func=_cmd_verify)
 

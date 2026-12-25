@@ -88,7 +88,7 @@ safe-table mask examples/   --config examples/policy.json   --out masked/   --va
 Pass the same `--config` (or `--keys`/`--mask`/`--scrub`) used during `mask` so all intended columns are verified:
 
 ```bash
-safe-table verify --source examples/ --masked masked/ --config examples/policy.json
+safe-table verify --source examples/ --masked masked/ --config examples/policy.json --vault .safe-table-vault.json
 ```
 
 Expected output:
@@ -200,6 +200,7 @@ safe-table verify --source <file_or_dir...> --masked <file_or_dir...> [options]
 | `--delimiter CHAR` | `,` (CSV) / `\t` (TSV) | Explicit single-character delimiter for both source and masked CSV/TSV files (or `"delimiter"` in `policy.json`) |
 | `--encoding CODEC` | strict UTF-8 (+ BOM) | Explicit text encoding override for source CSV/TSV files (e.g., `cp1252`, `latin-1`; or `"encoding"` in `policy.json`) |
 | `--masked-encoding CODEC` | strict UTF-8 (+ BOM) | Explicit text encoding override for masked CSV/TSV files if they are not UTF-8 (default works automatically for `safe-table mask` outputs) |
+| `--vault FILE` | none | Optional matching local vault JSON written by the relevant `mask --vault` run for pseudonym-aware span verification (malformed or inconsistent vaults are rejected as `INCONCLUSIVE`) |
 | `--config FILE` | none | Policy JSON file matching your `mask` run |
 
 #### Exit Codes: Successful Masking vs. Successful Verification
@@ -208,8 +209,17 @@ safe-table verify --source <file_or_dir...> --masked <file_or_dir...> [options]
 
 | Command | Exit `0` | Exit `1` | Exit `2` |
 | :--- | :--- | :--- | :--- |
-| **`safe-table mask`** | Masking completed with `PASS` **or** `INCONCLUSIVE` (for example, numeric-only `--jitter` with no PII columns; prints a prominent `WARNING: Leak check is INCONCLUSIVE` and never prints `PASS`) | Actual residual raw value leak(s) detected in masked output | Input/argument error |
-| **`safe-table verify`** | Scoped `PASS`: at least one sensitive value inspected, all source tables/sheets and configured columns covered, and 0 residual exact matches found | Actual residual raw value leak(s) detected | `INCONCLUSIVE` (incomplete coverage, 0 values checked, missing table/sheet, or skipped configured column) or input/argument error |
+| **`safe-table mask`** | Masking completed with `PASS` **or** `INCONCLUSIVE` (for example, numeric-only `--jitter` with no PII columns; prints a prominent `WARNING: Leak check is INCONCLUSIVE` and never prints `PASS`) | Residual raw value leak(s) or structural failure(s) detected in masked output | Input/argument error (including duplicate input table/workbook basenames rejected before writing outputs) |
+| **`safe-table verify`** | Scoped `PASS`: unambiguous 1-to-1 table/sheet match, row counts and ordered schemas intact on every table, at least one sensitive column/value inspected, and 0 residual matches found | Residual raw value leak(s) **or** confirmed structural failure (missing/extra table or worksheet, row-count mismatch, missing/extra/reordered columns, duplicate columns) | `INCONCLUSIVE` (duplicate/ambiguous table identities, ambiguous multi-workbook renames, malformed or inconsistent `--vault`, 0 sensitive columns/values inspected, or skipped configured sensitive column) or input/argument error |
+
+#### Table Identity, Renaming, and Structural Integrity Rules (`verify`)
+
+* **One-to-one identity matching & duplicate rejection:** `safe-table mask` rejects duplicate input basenames (for example `dir_a/customers.csv` and `dir_b/customers.csv`) before writing output files so outputs cannot silently overwrite each other. `safe-table verify` matches source and masked tables strictly one-to-one and returns `INCONCLUSIVE` (exit `2`) when duplicate identities or ambiguous multi-workbook renames prevent deterministic correspondence.
+* **Supported rename workflows:** Renaming a single flat file (`original.csv` -> `masked_output.csv`) or a single `.xlsx` workbook (`original.xlsx` -> `original_masked.xlsx`, matching unique worksheets one-to-one by `sheet_name`) continues to work automatically. Multi-file and multi-workbook batches require matching unique identities.
+* **Structural integrity across all tables (including non-PII tables):** Every matched table/worksheet must preserve its exact row count (`len(source) == len(masked)`), complete column set (no missing sensitive or non-sensitive columns and no unexpected extra columns), exact column order, and unique column names. Missing expected tables/worksheets and unexpected extra masked tables/worksheets also return `FAIL` (exit `1`). Zero-row source and masked tables pass structural checks but still return `INCONCLUSIVE` when zero sensitive values were inspected.
+* **Pseudonym-aware span verification (`--vault`):** During `safe-table mask`, in-run verification automatically receives the generated pseudonyms so tokens occurring inside an exact case-sensitive generated pseudonym (for example `Tech` inside `Harborline Tech`) do not trigger false failures while genuine leaks elsewhere in the same cell or overlapping beyond the pseudonym span still return `FAIL`. For standalone `safe-table verify`, pass `--vault <vault.json>` using the matching vault from that mask run; without `--vault`, standalone verification applies strict residual matching without pseudonym suppression. Malformed or inconsistent vaults (wrong schema, mismatched keys, uncovered source values, or wrong-salt masked outputs) are never trusted and produce `INCONCLUSIVE` (exit `2`) without exposing vault raw values.
+* **Preserved email domains & explicitly kept columns:** When `preserve_domain` is enabled, only the preserved `@domain` span in eligible email columns is suppressed (raw local parts, complete raw emails, and raw company names outside preserved email domains still return `FAIL`). Columns listed in `--keep` / `keep_columns` are intentionally excluded from residual leak scanning (while remaining subject to full structural integrity checks) so preserved business attributes like `region` do not false-fail against unrelated `company`/`person_name` values; all pseudonymized and scrubbed columns remain strictly verified.
+* **Verification scope boundary:** Row-count and ordered-schema parity confirms structural consistency, but does **not** prove record-by-record row identity (for example if two unrelated files share identical headers and row counts) and does **not** guarantee zero PII in unclassified columns, explicitly kept columns, or standalone prose.
 
 ---
 
@@ -247,7 +257,7 @@ Business exports from Excel, ERP systems, and European CRMs frequently use legac
     ```bash
     safe-table scan export_eu.csv --delimiter ';' --encoding cp1252
     safe-table mask export_eu.csv --delimiter ';' --encoding cp1252 --number-format comma --jitter-amounts 0.05 --out masked/ --vault .safe-table-vault.json
-    safe-table verify --source export_eu.csv --masked masked/export_eu.csv --delimiter ';' --encoding cp1252
+    safe-table verify --source export_eu.csv --masked masked/export_eu.csv --delimiter ';' --encoding cp1252 --vault .safe-table-vault.json
     safe-table unmask masked/export_eu.csv --delimiter ';' --vault .safe-table-vault.json --out restored_eu.csv
     ```
 * **Delimiters:** `.csv` defaults to `,` and `.tsv` defaults to tab (`\t`). For `;`, `|`, or another single-character delimiter, pass `--delimiter` (for example `--delimiter ';'`, `--delimiter '|'`, or `--delimiter '\t'` for tab on a `.csv` extension) or set `"delimiter": ";"` in `policy.json`. Use the same delimiter setting across `scan`, `mask`, `verify`, and `unmask`:
@@ -280,7 +290,7 @@ safe-table scan examples/crm_export.xlsx
 safe-table mask examples/crm_export.xlsx --keys customer_id --jitter-amounts 0.05 --shift-dates 14 --out masked_xlsx/ --vault .safe-table-vault.json --report audit_report.html
 
 # Run scoped post-masking verification across all sheets
-safe-table verify --source examples/crm_export.xlsx --masked masked_xlsx/crm_export.xlsx --keys customer_id
+safe-table verify --source examples/crm_export.xlsx --masked masked_xlsx/crm_export.xlsx --keys customer_id --vault .safe-table-vault.json
 
 # Unmask a multi-sheet Excel output locally
 safe-table unmask masked_xlsx/crm_export.xlsx --vault .safe-table-vault.json --out restored_crm_export.xlsx
@@ -296,7 +306,7 @@ Many business Excel exports include a report title, merged banner, or blank rows
   ```bash
   safe-table scan sales_report.xlsx --header-row 3
   safe-table mask sales_report.xlsx --header-row 3 --keys customer_id --out masked/ --vault .safe-table-vault.json
-  safe-table verify --source sales_report.xlsx --masked masked/sales_report.xlsx --header-row 3 --masked-header-row 1 --keys customer_id
+  safe-table verify --source sales_report.xlsx --masked masked/sales_report.xlsx --header-row 3 --masked-header-row 1 --keys customer_id --vault .safe-table-vault.json
   safe-table unmask masked/sales_report.xlsx --header-row 1 --vault .safe-table-vault.json --out restored_sales_report.xlsx
   ```
 * **Current Excel limitations:** One `header_row` applies uniformly to all selected sheets in a workbook (per-sheet header mapping and multi-row header flattening are not supported). The writer reconstructs a simplified tabular `.xlsx` workbook: pre-header title/metadata rows, formulas (only cached values are read), charts, pivot tables, comments, merged cells, conditional formatting, custom number formats, macros, and hidden sheet states are not preserved.
@@ -348,6 +358,21 @@ Any flag passed directly on the command line (such as `--style token`, `--header
 | **Numeric Jitter** (`±5%`, `Decimal` + `ROUND_HALF_EVEN`) | `-$500.00`, `($120.00)`, `€1.234,56`, `₹1,23,456.78`, `2.5E+03` | Preserves currency symbol/position, sign/parentheses, grouping (`dot`/`comma`/`indian`), decimal precision, and scientific notation | Same |
 
 ---
+
+#### Free-Text Scrubbing & Single-Pass Entity Matching
+
+In Pass 2, `safe-table` builds a single-pass tokenized prefix-trie matcher once from all structured entities masked in Pass 1 and applies it (followed by standard PII regexes) across free-text columns:
+
+* **Single-pass leftmost-longest replacement:** Scanning advances past every matched span so newly generated pseudonyms are never reprocessed if they happen to contain another raw entity name. When entities overlap (for example `Acme` and `Acme Corp`), the longest match wins deterministically.
+* **Case and internal-whitespace normalisation:** Multi-token `person_name` and `company` entities (such as `Ananya Sharma` or `Acme Corp`), declared digit-bearing join keys of length `>= 2` (such as `C01` or `CUST-1001`), and other non-name/company entities of length `>= 4` (emails, phones, addresses, SSNs) match case-insensitively and across flexible internal whitespace (`ANANYA SHARMA`, `ananya sharma`, `Ananya  Sharma`) using the same deterministic pseudonym.
+* **Conservative single-token and short-entity policy:**
+  * Single-token `person_name` and `company` entities of any length (such as `Mark`, `Bill`, `Bob`, `Li`, `May`) use **case-sensitive** matching by default with strict token and identifier boundaries so ordinary English prose words (like `"mark"` in `"Please mark this ticket as urgent"` or `"bill"` in `"Please pay the bill"`) are not corrupted. Trade-off: case variants of a single-token name or company that differ from the structured casing (for example `MARK` or `mark` when the structured value is `Mark`) remain untouched in free text, while exact structured occurrences (`Mark`, `Bill`) are scrubbed and verified consistently.
+  * Short 2-3 character pure-letter values in other categories also require case-sensitive matching with strict token boundaries.
+  * Single-character values (`len == 1`) are masked and verified in their structured columns, but excluded from free-text scrubbing (with a warning for single-character declared join keys) to avoid corrupting ordinary text.
+* **Strict token and identifier boundaries:** Contiguous Unicode word/underscore tokenization prevents substring corruption (`Mark` never alters `Marketing`, `Bill` never alters `Billing`, `C001` never alters `C001_suffix`, `C01` never alters `AC01`). Directly attached hyphenated extensions are also protected (`C01` never alters `C01-XYZ` or `XYZ-C01`; `CUST-1001` never alters `CUST-1001-EXT`), while ordinary punctuation around standalone entities (`(C01)`, `C01,`, `C01.`, `C01:`, `C01;`, `C01 - VIP`) matches normally.
+* **Normalisation collisions:** If two distinct raw structured entities collapse to the same case/whitespace key (for example `"John  Smith"` and `"john smith"`), exact text matches retain their own pseudonym, ambiguous variants resolve deterministically (preferring declared join keys), and a privacy-safe warning is emitted without exposing raw values.
+* **Vault unmasking reversibility:** `unmask` also runs single-pass token-bounded replacement. Because the vault stores one canonical `masked -> original` mapping per pseudonym, unmasking restores the canonical structured entity form (for example `"Ananya Sharma"`), not the original free-text uppercase or extra-space styling.
+* **Email regex scope & performance:** `EMAIL_RE` matches standard ASCII email addresses (including plus addressing, underscores, and subdomains) with linear-time scanning on long malformed inputs and a cheap `@` pre-filter; it rejects leading/repeated dots and malformed domains, and does not attempt universal RFC 5322 or internationalised Unicode email validation.
 
 #### Numeric Jitter Precision, Rounding & Locale Handling
 
@@ -422,14 +447,14 @@ jobs:
 
 ## 10. Troubleshooting & FAQ
 
-**Q: Why did a column named `product_name` stay unmasked?**  
+**Q: Why did a column named `product_name` stay unmasked?**
 `safe-table` intentionally excludes non-person name columns (`product_name`, `tier_name`, `region_name`, `campaign_name`, etc.) so analytical dimensions stay readable. Use `--mask product_name` if you want to pseudonymize it anyway.
 
-**Q: Why are my masked revenue numbers slightly different from the original after `unmask`?**  
+**Q: Why are my masked revenue numbers slightly different from the original after `unmask`?**
 `unmask` restores pseudonymized entities (IDs, names, emails, companies, phones, IPs). Numeric jitter (`--jitter`) and date shifts (`--shift-dates`) are intentionally one-way privacy perturbations.
 
-**Q: Can I mask two batches on different days and still join them together?**  
+**Q: Can I mask two batches on different days and still join them together?**
 For small/low-collision batches, set the same `SAFE_TABLE_SALT` environment variable on both runs. Note that in `0.2.4`, collision retries still depend on row encounter order and batch inputs, so cross-run determinism can drift when collisions occur (using `--style token` reduces realistic-pool collisions compared to small word lists, though full order-independent cross-run determinism is planned for `0.4.0`).
 
-**Q: Does `safe-table` make any network requests or send data to an API?**  
+**Q: Does `safe-table` make any network requests or send data to an API?**
 Never. It uses only Python's standard library (`csv`, `json`, `hmac`, `hashlib`, `re`, `datetime`) and works completely air-gapped.
